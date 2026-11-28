@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)；宿主半从 0.18.0 起只有**一个文件** `host.mjs`（此前各版本按 `host.vN.mjs` 发布，`vN` 是 DSH config-only HMR 不重载同路径模块的缓存失效手段，已在 0.18.0 取消——见该版本条目）。
 
+## 0.22.0 — 2026-11-29
+
+- **新增：思考陷入病态重复时可配置一段回复内容**（`reasoningLoop`）。上游的思考循环守卫（`dsh-providers-hub` 的 sse loop guard）判定模型在打转时会用机器码 `REASONING_LOOP` 中止本轮，报文是「模型X陷入病态重复，已中止本轮（**不是**输出 token 上限）」。此前这类失败只能靠 `msg~病态重复` 规则碰运气重试，重发的是同一段思考，往往再打转一遍。
+  - 现在的处置：先在 `agent/request-error` 钩子上把 `reasoningLoop.text` 作为一条模型可见的提示追加进会话（`role: user`、`source.kind = llm-error-retry-loop-notice`），再照常走规则表——命中就按规则的 `delayMs` / `maxRetries` 原地重试。
+  - 同一条链注入满 `reasoningLoop.maxNotices`（默认 1，范围 1–10）条后不再注入、也不再原地重试，直接 `next()` 放行给下游路由换模型（model-failover-manager 对这类失败正是换组内下一个模型）。按轮计数，换轮自动归零，`agent/disposed` 即清理。
+  - 命中判定认两条：`failure.code` 等于 `REASONING_LOOP`，或 message 命中 `病态重复|思考(陷入|… )重复|repetitive reasoning|degenerat(e|ion) loop`。只认 code 不够——中间层会把 code 改写成 `UNKNOWN`，而报文里那句话带不走。
+  - `enabled: false` 退回纯规则行为：只按规则表重试，不追加任何回复内容。
+- **`reasoningLoop` 的编辑入口**：设置分区与备用页各一组控件（开关 + 条数 + 回复内容文本框），保存写入 `rules.json` 的同名字段；补丁行 `config.reasoningLoop` 作为部署默认，界面文件优先。
+- **备用页注入改用 `embedJson`**：把 `DEFAULT_RULES` / 默认回复文本嵌进内联脚本时先转义 `<`（含 `</script>`）、U+2028、U+2029。此前回复内容里写 `</script>` 会提前终止脚本块，整页按钮全废。
+- 宿主半：`host.mjs`。浏览器半：`client.js`。
+
 ## 0.21.0 — 2026-11-24
 
 - **修复：内置默认规则在界面列表里看不见、也改不了**。0.20.x 的 `loadRulesFile()` 一旦发现 `rules.json` 存在就**整体替换**生效规则集，于是 0.20.0 新写的 8 条默认对任何升级上来的部署都不存在——它们既不出现在设置分区/备用页的表格里，也没法删改；用户看到的只是「默认配置怎么没了」。

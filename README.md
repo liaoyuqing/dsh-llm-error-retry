@@ -133,12 +133,35 @@ notMultimodal:
   # text 可省略，默认文案见 host 文件 DEFAULT_NOT_MULTIMODAL
 ```
 
+## 思考陷入病态重复
+
+推理模型偶尔会在同一段思考里打转：一句话换个说法再写一遍，几十轮都出不来。上游的思考循环守卫发现后会用机器码 `REASONING_LOOP` 中止本轮，报文是「模型X陷入病态重复，已中止本轮（**不是**输出 token 上限）」。这不是模型坏了，是这一段推理走死了，所以默认可配置一段回复内容，先纠正思路再重试：
+
+1. **先注入一条可编辑的提示**（`role: user`、来源标记 `llm-error-retry-loop-notice`），告诉模型上一轮在重复、要换一种思路、这不是任务完成也不是长度上限。提示原文由 `reasoningLoop.text` 决定，界面里能直接改。
+2. **再走规则表**：命中 `msg~病态重复`（或任何匹配这次失败的规则）就按该规则的 `delayMs` / `maxRetries` 原地重试——模型拿到新提示后常能自己跳出循环。
+3. **注入到上限就放行**：同一条链注入满 `reasoningLoop.maxNotices` 条后不再注入，也不再原地重试，直接 `next()` 交给下游路由换模型（model-failover-manager 对这类失败正是换组内下一个模型）。
+
+命中判定认两条：`failure.code` 等于 `REASONING_LOOP`，或 message 命中 `病态重复|思考(陷入|… )重复|repetitive reasoning|degenerat(e|ion) loop`。只认 code 不够——中间层（`AggregateError`、别家路由的门面转发）会把 code 改写成 `UNKNOWN`，而报文里那句话带不走。
+
+关掉它（`enabled: false`）退回纯规则行为：只按规则表重试，不追加任何回复内容。
+
+对应配置（补丁行 `config.reasoningLoop`，或设置分区里的开关 + 条数 + 回复内容）：
+
+```yaml
+reasoningLoop:
+  enabled: true
+  maxNotices: 1     # 每条链最多注入几条（1–10），用完就交给路由换模型
+  # text 可省略，默认文案见 host 文件 DEFAULT_REASONING_LOOP
+```
+
+**为什么要配回复内容而不是只重试**：同一段思考原样重发必然再打转一遍，只有把「你在重复」这件事说给它听，重试才有意义。**为什么注入满就交给路由**：换提示也救不回来时，再烧几遍延时的收益远低于换个模型。
+
 ## 配置来源（优先级从高到低）
 
 
-1. **GUI 界面保存**：`~/.dsh/llm-error-retry/rules.json`（含设置分区与备用页，两处等价；跨重启持久，`npm` 升级不影响）。文件里除 `rules` 外还存 `honorRetryAfterMaxMs`（Retry-After 采信上限）、`firstTokenTimeout`（首字超时）与 `notMultimodal`（多模态提示）。
-2. `~/.dsh/cordis.patch.yml` 中同 id（`llm-error-retry`）覆盖行的 `config.rules`、`config.honorRetryAfterMaxMs`、`config.firstTokenTimeout` 与 `config.notMultimodal`。
-3. 本包内置默认（`cordis.patch.yml`，与代码兜底默认一致）：8 条规则 `429`、`400`、`msg~finish_reason: error`、`msg~Provider returned an empty response`、`TRANSPORT`、`524`、`msg~病态重复`、`TIMEOUT`，均 `5s × 5`；`honorRetryAfterMaxMs` 10s、首字超时 90s、`notMultimodal.maxNotices` 3。
+1. **GUI 界面保存**：`~/.dsh/llm-error-retry/rules.json`（含设置分区与备用页，两处等价；跨重启持久，`npm` 升级不影响）。文件里除 `rules` 外还存 `honorRetryAfterMaxMs`（Retry-After 采信上限）、`firstTokenTimeout`（首字超时）、`notMultimodal`（多模态提示）与 `reasoningLoop`（病态重复的回复内容）。
+2. `~/.dsh/cordis.patch.yml` 中同 id（`llm-error-retry`）覆盖行的 `config.rules`、`config.honorRetryAfterMaxMs`、`config.firstTokenTimeout`、`config.notMultimodal` 与 `config.reasoningLoop`。
+3. 本包内置默认（`cordis.patch.yml`，与代码兜底默认一致）：8 条规则 `429`、`400`、`msg~finish_reason: error`、`msg~Provider returned an empty response`、`TRANSPORT`、`524`、`msg~病态重复`、`TIMEOUT`，均 `5s × 5`；`honorRetryAfterMaxMs` 10s、首字超时 90s、`notMultimodal.maxNotices` 3、`reasoningLoop.maxNotices` 1。
 
 **内置默认总是显示在列表里，可改可删。** 界面上那张表就是当前生效的全部规则，不存在「藏在下面、看不见也改不了」的默认。
 
@@ -150,7 +173,7 @@ notMultimodal:
 
 ## 工作原理
 
-- **宿主半**（`host.mjs`）：DSH 每次模型请求失败会派发 `agent/request-error` waterfall（payload 携带 `failure{message,code,status?,providerRetryAfterMs?}`、`retryPolicy`、`signal`）。插件命中规则后等待 `delayMs`，返回 `{kind:'retry'}` 让 agent 循环重新发起同一请求；并写入 `llm/retry` / `llm/retry-started` 会话持久事件（与内置重试同一契约、同一 retryId 贯穿整条链，且链号与 retryId 一律从会话日志续，不存进程内存），聊天区原生卡片即时渲染。输出截断的自动续写走 `agent/assistant-stream`（记录每步 finish）+ `agent/turn-stopping`（在轮次收尾处补投一步）+ `session/event`（轮次收尾后跨轮重开）三个钩子；首字超时走 `llm/stream` waterfall（包一层异步生成器，到点产出合成的 TIMEOUT finish chunk）；「不支持多模态」在同一个 `agent/request-error` 钩子上抢先处理（先落 `image/offload` 决定把图片换成占位说明、再注入提示，然后同一步返回 retry）。
+- **宿主半**（`host.mjs`）：DSH 每次模型请求失败会派发 `agent/request-error` waterfall（payload 携带 `failure{message,code,status?,providerRetryAfterMs?}`、`retryPolicy`、`signal`）。插件命中规则后等待 `delayMs`，返回 `{kind:'retry'}` 让 agent 循环重新发起同一请求；并写入 `llm/retry` / `llm/retry-started` 会话持久事件（与内置重试同一契约、同一 retryId 贯穿整条链，且链号与 retryId 一律从会话日志续，不存进程内存），聊天区原生卡片即时渲染。输出截断的自动续写走 `agent/assistant-stream`（记录每步 finish）+ `agent/turn-stopping`（在轮次收尾处补投一步）+ `session/event`（轮次收尾后跨轮重开）三个钩子；首字超时走 `llm/stream` waterfall（包一层异步生成器，到点产出合成的 TIMEOUT finish chunk）；「不支持多模态」在同一个 `agent/request-error` 钩子上抢先处理（先落 `image/offload` 决定把图片换成占位说明、再注入提示，然后同一步返回 retry）；「思考病态重复」也在同一个钩子上：先注入 `reasoningLoop.text`，再由规则表决定重试，注入满 `maxNotices` 条后放行给下游路由。
 - **浏览器半**（`client.js`）：DSH 的双拼包机制——`package.json` 声明 `dsh.client.platform=web` + `exports["./client"]`，宿主 client-modules 扫描到后把 bundle 并入 GUI 启动图（`window.__ModuleLoader__.load` 注册协议，与官方打包产物一致），在浏览器端注册 `settings.section` 设置分区。数据面走宿主 `webServer` 路由 `/llm-error-retry/api/config`（同源 fetch）。
 
 ## 二次开发注意（DSH 平台怪癖清单）

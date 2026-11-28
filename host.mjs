@@ -13,7 +13,7 @@
  * notMultimodal.maxNotices 3；代码兜底默认与包内 cordis.patch.yml 同步，新装即按这套规则
  * 工作，不用再手工改补丁行或界面。
  *
- * 0.21.0（本版）：**内置默认规则回到列表里**。0.20.x 读到规则文件就整体替换生效集，
+ * 0.21.0：**内置默认规则回到列表里**。0.20.x 读到规则文件就整体替换生效集，
  * 于是老部署的 rules.json（只有用户当时存的那几条）把 0.20.0 新写的 8 条默认挡在外面——
  * 它们既不在界面上，也删不掉，看起来像「默认配置丢了」。现在规则文件带 `configVersion`：
  * 读到旧文件（无此字段）就按 `code` 去重把默认补在后面并就地升级；此后列表即权威，
@@ -95,11 +95,12 @@
  * 日志续——扫同一 session 已持久化的 llm/retry-started 事件得出链号与 retryId，
  * 会话因此可以被正常打开、重放。
  *
- * 0.21.0（本版）：**内置默认规则回到列表里**。0.20.x 读到规则文件就整体替换生效集，
- * 于是老部署的 rules.json（只有用户当时存的那几条）把新写的 8 条默认挡在外面——它们既
- * 不在界面上，也删不掉，看起来像「默认配置丢了」。现在规则文件带 `configVersion`：
- * 读到旧文件（无此字段）就按 `code` 去重把默认补在后面并就地升级，此后列表即权威，
- * 界面删掉一条再保存不会再被补回来；另加「恢复内置默认」一键重置。
+ * 0.22.0（本版）：新增「思考陷入病态重复」的可配置回复内容（config.reasoningLoop）。
+ * 适配器的思考循环守卫（dsh-providers-hub 的 sse loop guard）以机器码 REASONING_LOOP
+ * 中止本轮时，先把一条可编辑的提示追加进会话（说明上一轮那段推理在打转、要换一种思路），
+ * 再照常按规则决定是否原地重试；同一条链上注入到 maxNotices 之后不再重试，直接放行给
+ * 下游路由换模型（model-failover 对退化类失败的处置就是换模型）。关掉它退回纯规则行为：
+ * 由 msg~病态重复 / REASONING_LOOP 这类规则码自己决定重试次数与休眠。
  *
  * 配置来源（高→低）：<数据目录>/rules.json（界面保存）→ 补丁行 config.rules → 代码兜底默认（8 条规则 5s×5）。
  * 界面：GUI「设置」→「LLM 错误重试」；备用页 http://127.0.0.1:3080/llm-error-retry
@@ -201,6 +202,29 @@ const NOT_MULTIMODAL_PATTERN = /not[\s_-]*multimodal/i
 const NOTICE_SOURCE = 'llm-error-retry-notice'
 /** 自动续写注入消息的来源标记（区分人工输入与插件注入）。 */
 const CONTINUATION_SOURCE = 'llm-error-retry-continuation'
+
+/**
+ * 「思考陷入病态重复」的处置：模型没坏，坏的是这一段推理在原地打转。直接报错等于把
+ * 一次可以自己纠正的退化丢给用户，所以先把一条**可配置**的提示追加进会话（告诉模型
+ * 上一轮在重复、换一种思路），再交给规则引擎决定要不要原地重试。
+ * maxNotices 是每条链的注入上限：注入完仍然重复，说明换提示也救不回来，交给下游路由
+ * 换模型比再烧几遍延时有用。
+ */
+const DEFAULT_REASONING_LOOP = {
+  enabled: true,
+  maxNotices: 1,
+  text: '【自动提示】上一轮思考陷入重复（同一段推理反复出现）已被中止——这不是任务完成，也不是输出长度上限。请换一种思路，不要重复刚才那段推理，直接推进任务；若再次陷入同一种循环，会改由其它模型继续。',
+}
+/** 「思考重复」提示的来源标记（区分人工输入与插件注入）。 */
+const LOOP_NOTICE_SOURCE = 'llm-error-retry-loop-notice'
+/** 适配器给「思考陷入病态重复」的机器码（dsh-providers-hub 的 sse loop guard）。 */
+const REASONING_LOOP_CODE = 'REASONING_LOOP'
+/**
+ * 病态重复的文案判据。机器码可能被中间层改写成 UNKNOWN（AggregateError、别家路由的
+ * 门面转发），而报文里那句「病态重复」带不走，所以两条都认。
+ */
+const REASONING_LOOP_PATTERN = /病态重复|思考(?:陷入|.{0,6})重复|repetitive reasoning|degenerat(?:e|ion) loop/i
+
 const DEFAULT_MAX_TOKENS = {
   enabled: true,
   text: '继续',
@@ -404,6 +428,30 @@ export function validateNotMultimodal(input) {
 }
 
 /**
+ * Validate the `reasoningLoop` deployment setting.
+ * @param {unknown} input - raw value from the patch row or rules file.
+ * @returns {{ enabled: boolean, maxNotices: number, text: string }} a resolved setting.
+ * @throws {Error} when a supplied value is of the wrong type or out of range.
+ */
+export function validateReasoningLoop(input) {
+  if (input === undefined || input === null) return { ...DEFAULT_REASONING_LOOP }
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('llm-error-retry: reasoningLoop must be an object of { enabled, maxNotices, text }')
+  }
+  const enabled = input.enabled === undefined ? DEFAULT_REASONING_LOOP.enabled : input.enabled
+  if (typeof enabled !== 'boolean') throw new Error('llm-error-retry: reasoningLoop.enabled must be a boolean')
+  const maxNotices = input.maxNotices === undefined ? DEFAULT_REASONING_LOOP.maxNotices : Number(input.maxNotices)
+  if (!Number.isInteger(maxNotices) || maxNotices < 1 || maxNotices > MAX_NOTICES_LIMIT) {
+    throw new Error('llm-error-retry: reasoningLoop.maxNotices must be an integer within 1..' + MAX_NOTICES_LIMIT)
+  }
+  const text = input.text === undefined ? DEFAULT_REASONING_LOOP.text : input.text
+  if (typeof text !== 'string' || text.trim().length === 0) {
+    throw new Error('llm-error-retry: reasoningLoop.text must be a non-empty string')
+  }
+  return { enabled, maxNotices, text }
+}
+
+/**
  * 判断一次失败是不是「当前模型不支持多模态」。
  * @param {unknown} failure - the normalized LlmFailure carried by the event.
  * @returns {boolean} true when the upstream rejected the request for lack of multimodal support.
@@ -412,6 +460,18 @@ function isNotMultimodalFailure(failure) {
   if (failure === null || typeof failure !== 'object') return false
   const message = typeof failure.message === 'string' ? failure.message : ''
   return NOT_MULTIMODAL_PATTERN.test(message)
+}
+
+/**
+ * 判断一次失败是不是「思考陷入病态重复」。
+ * @param {unknown} failure - the normalized LlmFailure carried by the event.
+ * @returns {boolean} true when the model's reasoning was aborted as repetitive.
+ */
+function isReasoningLoopFailure(failure) {
+  if (failure === null || typeof failure !== 'object') return false
+  if (String(failure.code ?? '').toUpperCase() === REASONING_LOOP_CODE) return true
+  const message = typeof failure.message === 'string' ? failure.message : ''
+  return REASONING_LOOP_PATTERN.test(message)
 }
 
 /**
@@ -540,11 +600,26 @@ function snapshotFailure(failure) {
 }
 
 /**
+ * 把一份值嵌进备用页的内联脚本。
+ *
+ * 直接 `JSON.stringify` 不够：字符串里的 `</script>` 会提前终止脚本块，U+2028/U+2029
+ * 在旧引擎里是非法换行。这两类转义后 JSON 语义不变，脚本块也不会被截断。
+ * @param {unknown} value - the value to embed as a JavaScript literal.
+ * @returns {string} a JSON literal safe inside an inline script block.
+ */
+function embedJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
+/**
  * 渲染备用配置页。
  * @param {Array<{ code: string, delayMs: number, maxRetries: number }>} defaults - deployment default rules for the reset button.
  * @returns {string} the full HTML document.
  */
-function renderPage(defaults) {
+function renderPage(defaults, loopDefaults = DEFAULT_REASONING_LOOP) {
   return `<!doctype html>
 <html lang="zh">
 <head>
@@ -627,13 +702,26 @@ function renderPage(defaults) {
     </div>
     <div class="settings-help">上游回 <code>The request model is not multimodal</code> 时不把错误抛给用户：先把本请求里还没省略的图片标记为「已省略」（与宿主 compaction-image-offload 共用同一份持久决定，之后装配的请求用占位文字代替图片字节，人类对话里的原图不受影响），再往会话里追加一条模型可见的自动提示，然后<b>同一步重发</b>——本轮继续跑、不以失败收尾，模型会照常给出文字回答或提示你换模型。找不到可省略的图片时退回旧行为：只注入提示并放行给模型路由（model-failover）换模型。范围 1–10 条，取消勾选 = 关闭（恢复直接报错）。</div>
   </div>
+  <div class="settings">
+    <div class="settings-title">思考陷入病态重复时（模型推理在原地打转）</div>
+    <div class="settings-row">
+      <label style="display:flex;align-items:center;gap:6px"><input id="loop-enabled" type="checkbox"> 注入回复内容</label>
+      <input id="loop-max" type="number" min="1" max="10" step="1">
+      <span class="unit">条/轮</span>
+      <span id="loop-note" class="settings-note"></span>
+    </div>
+    <div class="settings-row" style="margin-top:6px">
+      <textarea id="loop-text" rows="4" style="width:100%;box-sizing:border-box;font:inherit;padding:6px 8px;border-radius:6px;border:1px solid rgba(127,127,127,.35);background:transparent;color:inherit" placeholder="这段内容会作为一条用户消息追加进会话，然后重发同一请求"></textarea>
+    </div>
+    <div class="settings-help">上游的思考循环守卫判出「模型陷入病态重复」时会以机器码 <code>REASONING_LOOP</code> 中止本轮。开启后不把这次失败直接抛给用户：先把上面这段内容作为一条<b>模型可见</b>的消息追加进会话（说明上一轮在打转、要换一种思路），再按规则表决定是否同一步重发；本轮注入到上限后不再重试，交给模型路由换模型续跑。规则表里的 <code>msg~病态重复</code> / <code>REASONING_LOOP</code> 决定重试次数与休眠。范围 1–10 条，取消勾选 = 只按规则表重试、不追加任何内容。</div>
+  </div>
   <div class="hint">规则码四种形态：① HTTP 状态码数字（429、500…：匹配 HTTP status、失败 code 和 message 中的独立数字）；② 机器码（RATE_LIMIT、QUOTA、SERVER、TRANSPORT、TIMEOUT、EMPTY_RESPONSE…，忽略大小写）；③ <b>字段=值</b>（如 <code>code=insufficient_quota</code>、<code>type=rate_limit_exceeded</code>：匹配 provider 返回 JSON 的字段，含被压平进 message 的响应体）；④ <b>msg~子串</b>（如 <code>msg~finish_reason: error</code>：忽略大小写地子串匹配失败 message，用于没有 status、只有一句文本的失败，例如 provider 用 finish_reason 终止请求时的 <code>Provider finish_reason: error</code>）。多条规则按顺序取第一条命中。delayMs 范围 100~3600000 毫秒；次数 0~1000（0 = 命中即上报）。服务端 Retry-After 更长时按提示推迟，但会被下方「服务端 Retry-After 采信上限」截断——上游的 <code>Retry-After: 3600</code> 不会让你等满一小时。休眠/重试过程显示在会话框重试卡片中。表里就是全部生效规则：默认规则也写在表里、可直接改或删（删掉再保存就不会再被补回来），「恢复默认规则」把列表整份换回补丁行的 config.rules。</div>
   <div class="sub" style="margin-top:18px"><b>最近活动</b></div>
   <ul id="events"><li>加载中…</li></ul>
 <script>
 (function () {
   var rows = [];
-  var DEFAULT_RULES = ${JSON.stringify(defaults)};
+  var DEFAULT_RULES = ${embedJson(defaults)};
   var dirty = false;
   var honorMs = 10000;
   var ftEnabled = true;
@@ -641,6 +729,10 @@ function renderPage(defaults) {
   var nmEnabled = true;
   var nmOffload = true;
   var nmMax = 3;
+  var loopEnabled = true;
+  var loopMax = 1;
+  var loopText = '';
+  var DEFAULT_LOOP_TEXT = ${embedJson(loopDefaults.text)};
   function $(id) { return document.getElementById(id); }
   function setNotice(text, cls) { var n = $('notice'); n.textContent = text; n.className = 'notice' + (cls ? ' ' + cls : ''); }
   function markDirty() { dirty = true; }
@@ -676,6 +768,17 @@ function renderPage(defaults) {
     $('nm-max').value = nmMax;
     $('nm-note').textContent = nmNote(nmEnabled, nmOffload, nmMax);
   }
+  function loopNote(enabled, max) {
+    if (!enabled) return '已关闭：只按规则表重试';
+    return '每轮最多注入 ' + max + ' 条，之后交给路由换模型';
+  }
+  function renderLoop() {
+    $('loop-enabled').checked = loopEnabled;
+    $('loop-max').value = loopMax;
+    $('loop-text').value = loopText;
+    $('loop-text').disabled = !loopEnabled;
+    $('loop-note').textContent = loopNote(loopEnabled, loopMax);
+  }
   function renderRows() {
     var tb = $('rows'); tb.innerHTML = '';
     if (rows.length === 0) {
@@ -705,7 +808,7 @@ function renderPage(defaults) {
   function renderEvents(list) {
     var ul = $('events'); ul.innerHTML = '';
     if (!list || list.length === 0) { var li0 = document.createElement('li'); li0.textContent = '暂无记录'; ul.appendChild(li0); return; }
-    var labels = { mounted: '挂载', sleeping: '休眠等待中', retrying: '已重新发起请求', cancelled: '休眠被取消', exhausted: '预算耗尽，错误上报', saved: '配置已保存', continuation: '已自动续写', 'continuation-exhausted': '续写次数用尽', 'continuation-stalled': '续写无进展已停止', restart: '已自动重开新轮', 'restart-exhausted': '重开新轮次数用尽', 'restart-stalled': '无实质推进未重开', 'first-token-timeout': '首字超时已中断', 'not-multimodal': '不支持多模态，已省略图片并重发', 'not-multimodal-skip': '不支持多模态，已达提示上限' };
+    var labels = { mounted: '挂载', sleeping: '休眠等待中', retrying: '已重新发起请求', cancelled: '休眠被取消', exhausted: '预算耗尽，错误上报', saved: '配置已保存', continuation: '已自动续写', 'continuation-exhausted': '续写次数用尽', 'continuation-stalled': '续写无进展已停止', restart: '已自动重开新轮', 'restart-exhausted': '重开新轮次数用尽', 'restart-stalled': '无实质推进未重开', 'first-token-timeout': '首字超时已中断', 'not-multimodal': '不支持多模态，已省略图片并重发', 'not-multimodal-skip': '不支持多模态，已达提示上限', 'reasoning-loop': '思考陷入病态重复，已注入提示', 'reasoning-loop-skip': '思考重复，已达提示上限，交给路由' };
     list.slice(0, 12).forEach(function (e) {
       var li = document.createElement('li');
       var t = new Date(e.at).toLocaleTimeString();
@@ -722,6 +825,10 @@ function renderPage(defaults) {
       } else if (e.type === 'not-multimodal' || e.type === 'not-multimodal-skip') {
         body = (e.provider || '?') + ' · 第 ' + (e.notices !== undefined ? e.notices : '?') + ' 条'
           + (e.offloaded !== undefined ? ' · 省略图片 ' + e.offloaded + ' 条消息' : '')
+      } else if (e.type === 'reasoning-loop') {
+        body = (e.provider || '?') + ' · 第 ' + (e.notices !== undefined ? e.notices : '?') + '/' + (e.maxNotices !== undefined ? e.maxNotices : '?') + ' 条提示，随后按规则重试'
+      } else if (e.type === 'reasoning-loop-skip') {
+        body = (e.provider || '?') + ' · 本轮已提示 ' + (e.notices !== undefined ? e.notices : '?') + ' 次，不再重试，交给路由换模型'
       } else {
         body = e.failure + ' · 规则「' + e.rule + '」 第 ' + (e.retry || e.attempts || '?') + '/' + (e.maxRetries != null ? e.maxRetries : '?') + ' 次 · 休眠 ' + Math.round((e.delayMs || 0) / 1000) + 's'
       }
@@ -739,6 +846,9 @@ function renderPage(defaults) {
           ? '已关闭'
           : (state.notMultimodal && state.notMultimodal.offloadImages === false ? '仅提示' : '省略图片+提示')
             + ' ' + (Number(state.notMultimodal && state.notMultimodal.maxNotices) || 0) + ' 条/轮')
+      + ' ｜ 病态重复 ' + (state.reasoningLoop && state.reasoningLoop.enabled === false
+          ? '仅按规则重试'
+          : '先提示再重试 ' + (Number(state.reasoningLoop && state.reasoningLoop.maxNotices) || 0) + ' 条/轮')
       + ' ｜ 来源：' + (state.source === 'file' ? '界面保存文件' : 'cordis.patch.yml 默认值')
       + (state.waiting > 0 ? ' ｜ 正在休眠等待: ' + state.waiting : '');
     if (state.waiting > 0) setNotice('有 ' + state.waiting + ' 个请求正在休眠等待重试…', 'warn');
@@ -765,6 +875,13 @@ function renderPage(defaults) {
         nmOffload = nm.offloadImages !== false;
         nmMax = Number(nm.maxNotices) || 3;
         renderNotMultimodal();
+      }
+      if (!keepDraft || !dirty) {
+        var lp = state.reasoningLoop || {};
+        loopEnabled = lp.enabled !== false;
+        loopMax = Number(lp.maxNotices) || 1;
+        loopText = typeof lp.text === 'string' && lp.text !== '' ? lp.text : DEFAULT_LOOP_TEXT;
+        renderLoop();
       }
       applyState(state);
     }).catch(function (e) { setNotice('读取失败：' + e, 'err'); });
@@ -802,6 +919,18 @@ function renderPage(defaults) {
     $('nm-note').textContent = nmNote(nmEnabled, nmOffload, nmMax);
     markDirty();
   };
+  $('loop-enabled').onchange = function () {
+    loopEnabled = $('loop-enabled').checked;
+    $('loop-text').disabled = !loopEnabled;
+    $('loop-note').textContent = loopNote(loopEnabled, loopMax);
+    markDirty();
+  };
+  $('loop-max').oninput = function () {
+    loopMax = Math.min(10, Math.max(1, Math.round(parseFloat($('loop-max').value) || 0)));
+    $('loop-note').textContent = loopNote(loopEnabled, loopMax);
+    markDirty();
+  };
+  $('loop-text').oninput = function () { loopText = $('loop-text').value; markDirty(); };
   $('add').onclick = function () { rows.push({ code: '', delayMs: 60000, maxRetries: 10 }); markDirty(); renderRows(); };
   $('defaults').onclick = function () {
     rows = DEFAULT_RULES.map(function (r) { return { code: r.code, delayMs: r.delayMs, maxRetries: r.maxRetries }; });
@@ -815,6 +944,7 @@ function renderPage(defaults) {
       honorRetryAfterMaxMs: honorMs,
       firstTokenTimeout: { enabled: ftEnabled, timeoutMs: ftMs },
       notMultimodal: { enabled: nmEnabled, offloadImages: nmOffload, maxNotices: nmMax },
+      reasoningLoop: { enabled: loopEnabled, maxNotices: loopMax, text: loopText },
     };
     fetch('/llm-error-retry/api/config', { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
       .then(function (res) {
@@ -856,6 +986,7 @@ export function apply(ctx, config = {}) {
   const yamlHonorRetryAfter = validateHonorRetryAfter(config.honorRetryAfterMaxMs)
   const yamlFirstToken = validateFirstTokenTimeout(config.firstTokenTimeout)
   const yamlNotMultimodal = validateNotMultimodal(config.notMultimodal)
+  const yamlReasoningLoop = validateReasoningLoop(config.reasoningLoop)
 
   let rules = yamlRules
   let rulesSource = 'yaml-default'
@@ -867,6 +998,8 @@ export function apply(ctx, config = {}) {
   let firstTokenTimeout = yamlFirstToken
   /** 不支持多模态时的自动提示：界面保存值优先于补丁行，保存后即时生效。 */
   let notMultimodal = yamlNotMultimodal
+  /** 思考陷入病态重复时的自动提示：界面保存值优先于补丁行，保存后即时生效。 */
+  let reasoningLoop = yamlReasoningLoop
 
   /** 活跃休眠的唤醒回调：finish(value) */
   const waiters = new Set()
@@ -886,12 +1019,13 @@ export function apply(ctx, config = {}) {
       honorRetryAfterMaxMs,
       firstTokenTimeout,
       notMultimodal,
+      reasoningLoop,
     }, null, 2))
   }
 
   function loadRulesFile() {
     try {
-      if (!existsSync(rulesFile)) { rules = yamlRules; rulesSource = 'yaml-default'; honorRetryAfterMaxMs = yamlHonorRetryAfter; firstTokenTimeout = yamlFirstToken; notMultimodal = yamlNotMultimodal; return }
+      if (!existsSync(rulesFile)) { rules = yamlRules; rulesSource = 'yaml-default'; honorRetryAfterMaxMs = yamlHonorRetryAfter; firstTokenTimeout = yamlFirstToken; notMultimodal = yamlNotMultimodal; reasoningLoop = yamlReasoningLoop; return }
       const parsed = JSON.parse(readFileSync(rulesFile, 'utf8'))
       // 设置单独校验：坏值只忽略它自己，不连累规则整体回落到 yaml 默认。
       if (parsed.honorRetryAfterMaxMs !== undefined) {
@@ -903,6 +1037,10 @@ export function apply(ctx, config = {}) {
       if (parsed.notMultimodal !== undefined) {
         try { notMultimodal = validateNotMultimodal(parsed.notMultimodal) } catch {}
       }
+      if (parsed.reasoningLoop !== undefined) {
+        try { reasoningLoop = validateReasoningLoop(parsed.reasoningLoop) } catch {}
+      }
+
       const fileRules = validateRules(parsed.rules)
       if (parsed.configVersion === CONFIG_VERSION) {
         rules = fileRules
@@ -924,6 +1062,8 @@ export function apply(ctx, config = {}) {
       honorRetryAfterMaxMs = yamlHonorRetryAfter
       firstTokenTimeout = yamlFirstToken
       notMultimodal = yamlNotMultimodal
+      reasoningLoop = yamlReasoningLoop
+
       rulesSource = 'yaml-default（覆盖文件被忽略：' + String((error && error.message) || error) + '）'
     }
   }
@@ -944,7 +1084,9 @@ export function apply(ctx, config = {}) {
         rulesSource,
         firstTokenTimeout,
         notMultimodal,
+        reasoningLoop,
         ui: UI_PATH,
+
         waiting: waiters.size,
         lastEvents: recent,
       }, null, 2))
@@ -977,6 +1119,52 @@ export function apply(ctx, config = {}) {
   // 再往上下文追加一条模型可见的自动提示，然后同一步重发——本轮继续跑，不以 error 收尾。
   /** agentId -> { turn, count }：按轮计数，换轮自动归零。 */
   const notMultimodalNotices = new Map()
+
+  /** agentId -> { turn, count }：「思考重复」提示按轮计数，换轮自动归零。 */
+  const reasoningLoopNotices = new Map()
+
+  /**
+   * 处置一次「思考陷入病态重复」失败：先注入可编辑的回复内容，再由规则引擎决定重试。
+   *
+   * 不复用同一段提示重发：注入的文本要明确告诉模型上一轮在重复、要换一种思路，否则
+   * 重发就是同一段思考再烧一遍。注入到 reasoningLoop.maxNotices 之后不再注入，调用方
+   * 据此直接放行给下游路由换模型。
+   *
+   * @param {any} agent - the agent whose reasoning looped.
+   * @param {number} turn - the turn that failed.
+   * @param {string|undefined} provider - the provider that aborted the stream.
+   * @param {unknown} failure - the normalized LlmFailure carried by the event.
+   * @returns {'injected'|'handed-over'|false} 'injected' when the notice was appended and the
+   *   caller should continue with rule matching; 'handed-over' when this turn already used its
+   *   notices and the failure must reach the downstream route; false when not handled here.
+   */
+  const noteReasoningLoop = (agent, turn, provider, failure) => {
+    if (!reasoningLoop.enabled) return false
+    if (!isReasoningLoopFailure(failure)) return false
+    const agentId = String(agent.id)
+    const state = reasoningLoopNotices.get(agentId)
+    const count = state !== undefined && state.turn === turn ? state.count : 0
+    if (count >= reasoningLoop.maxNotices) {
+      record({ type: 'reasoning-loop-skip', agent: shortId(agentId), provider, notices: count })
+      ctx.logger.info(`llm-error-retry: 本轮已注入 ${count} 条「思考重复」提示（上限 ${reasoningLoop.maxNotices}），不再原地重试，交给路由换模型`)
+      return 'handed-over'
+    }
+    try {
+      agent.session.append('user/message', {
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: reasoningLoop.text }],
+        source: { kind: LOOP_NOTICE_SOURCE },
+      }, { surfaceOp: 'append' })
+    } catch (error) {
+      ctx.logger.warn(`llm-error-retry: 注入「思考重复」提示失败：${String((error && error.message) || error)}`)
+      return false
+    }
+    reasoningLoopNotices.set(agentId, { turn, count: count + 1 })
+    record({ type: 'reasoning-loop', agent: shortId(agentId), provider, notices: count + 1, maxNotices: reasoningLoop.maxNotices })
+    ctx.logger.info(`llm-error-retry: 上游因思考陷入病态重复中止本轮，已注入「换一种思路」提示（第 ${count + 1}/${reasoningLoop.maxNotices} 条），随后按规则决定是否重试`)
+    return 'injected'
+  }
 
   /**
    * 把当前请求可见的图片全部标记为已省略，使之后装配的请求用占位文字代替图片字节。
@@ -1081,6 +1269,11 @@ export function apply(ctx, config = {}) {
     const multimodal = noteNotMultimodal(agent, turn, provider, failure)
     if (multimodal === 'retry') return Promise.resolve({ kind: 'retry' })
     if (multimodal === 'handed-over') return next()
+    // 思考陷入病态重复：模型没坏，是这段推理在原地打转。先注入可配置的回复内容（换一种
+    // 思路），再走下面的规则匹配——命中就按规则休眠重试，没命中就放行给下游换模型。
+    // 提示到上限后直接放行：同一段思考再烧几遍延时救不回来。
+    const loop = noteReasoningLoop(agent, turn, provider, failure)
+    if (loop === 'handed-over') return next()
     const rule = matchAgainst(rules, failure)
     if (rule === undefined) return next()
 
@@ -1180,6 +1373,8 @@ export function apply(ctx, config = {}) {
     continuations.delete(String(agent.id))
     restarts.delete(String(agent.id))
     notMultimodalNotices.delete(String(agent.id))
+    reasoningLoopNotices.delete(String(agent.id))
+
   })
 
   // 记录每个 agent 最近一步的 finish 与累计文本长度。
@@ -1469,7 +1664,7 @@ export function apply(ctx, config = {}) {
       res.statusCode = 200
       res.setHeader('content-type', 'text/html; charset=utf-8')
       res.setHeader('cache-control', 'no-store')
-      res.end(renderPage(yamlRules.map(({ code, delayMs, maxRetries }) => ({ code, delayMs, maxRetries }))))
+      res.end(renderPage(yamlRules.map(({ code, delayMs, maxRetries }) => ({ code, delayMs, maxRetries })), reasoningLoop))
       return
     }
     if (path === `${UI_PATH}/api/config`) {
@@ -1480,7 +1675,9 @@ export function apply(ctx, config = {}) {
           honorRetryAfterMaxMs,
           firstTokenTimeout,
           notMultimodal,
+          reasoningLoop,
           source: rulesSource,
+
           waiting: waiters.size,
           lastEvents: recent.slice(0, 12),
         })
@@ -1499,15 +1696,19 @@ export function apply(ctx, config = {}) {
         const nextNotMultimodal = body.notMultimodal === undefined
           ? notMultimodal
           : validateNotMultimodal(body.notMultimodal)
+        const nextReasoningLoop = body.reasoningLoop === undefined
+          ? reasoningLoop
+          : validateReasoningLoop(body.reasoningLoop)
         rules = next
         honorRetryAfterMaxMs = nextHonor
         firstTokenTimeout = nextFirstToken
         notMultimodal = nextNotMultimodal
+        reasoningLoop = nextReasoningLoop
         rulesSource = 'file'
         migratedDefaults = []
         // 整份列表落盘（含 configVersion），删掉的默认规则因此不会再被补回来。
         persistRules()
-        record({ type: 'saved', source: 'ui', rules: rules.map(({ code, delayMs, maxRetries }) => `${code}->${delayMs}ms x${maxRetries}`), honorRetryAfterMaxMs, firstTokenTimeout: nextFirstToken, notMultimodal: nextNotMultimodal })
+        record({ type: 'saved', source: 'ui', rules: rules.map(({ code, delayMs, maxRetries }) => `${code}->${delayMs}ms x${maxRetries}`), honorRetryAfterMaxMs, firstTokenTimeout: nextFirstToken, notMultimodal: nextNotMultimodal, reasoningLoop: nextReasoningLoop })
         ctx.logger.info(`llm-error-retry: rules saved via UI -> ${rules.map(({ code, delayMs, maxRetries }) => `${code}->${Math.round(delayMs / 1000)}s x${maxRetries}`).join(', ') || '(none, pass-through)'}; Retry-After 采信上限 ${Math.round(nextHonor / 1000)}s${nextHonor === 0 ? '（忽略服务端提示）' : ''}`)
         sendJson(res, 200, { ok: true })
       } catch (error) {

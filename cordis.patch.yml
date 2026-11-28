@@ -2,12 +2,18 @@
 # 浏览器半（设置页分区）由 client-modules 扫描本包 package.json 的 dsh.client 声明自动并入 GUI 启动图。
 # 这里就是**本包内置默认配置**：装完即按这套规则工作，日常改规则请直接用 GUI
 # （设置 → LLM 错误重试），它写入 <数据目录>/llm-error-retry/rules.json 并优先于本文件；
-# 首字超时 / Retry-After 采信上限 / 多模态提示与规则同一优先级（界面文件 > HOME 补丁行 > 本文件）。
+# 首字超时 / Retry-After 采信上限 / 多模态提示 / 病态重复提示与规则同一优先级（界面文件 > HOME 补丁行 > 本文件）。
 # 想固定改 YAML：在 ~/.dsh/cordis.patch.yml 加同 id 行整体覆盖 config（HOME 层优先于 bundle 层）。
 - insert:
     - id: llm-error-retry
       name: ./host.mjs
       config:
+        # 思考陷入病态重复（REASONING_LOOP）时：先注入这段回复内容，再按规则表决定是否重试。
+        # 注入满 maxNotices 条后不再重试，直接交给下游路由换模型。
+        reasoningLoop:
+          enabled: true
+          maxNotices: 1         # 每条链最多注入几条（1–10）
+          # text 可省略，默认文案见 host.mjs 的 DEFAULT_REASONING_LOOP
         # 模型不支持多模态时：先省略图片再注入提示，同一步重发，本轮不以失败收尾。
         notMultimodal:
           enabled: true

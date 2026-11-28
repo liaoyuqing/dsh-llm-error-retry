@@ -15,7 +15,7 @@ import assert from 'node:assert/strict'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 // 必须走 file:// URL：Windows 上裸的 `D:\…` 被 ESM 解析器当成协议 d:。
-const { apply, DEFAULT_RULES, mergeRulesWithDefaults, validateRules } = await import(pathToFileURL(join(root, 'host.mjs')).href)
+const { apply, DEFAULT_RULES, mergeRulesWithDefaults, validateRules, validateReasoningLoop } = await import(pathToFileURL(join(root, 'host.mjs')).href)
 
 let passed = 0
 let failed = 0
@@ -39,13 +39,15 @@ function makeCtx() {
   const disposers = []
   /** 注册进 webServer 的 prefix 路由：POST 保存要靠它，端到端用例自己发请求。 */
   const routes = []
+  /** 事件名 -> 监听器：`agent/request-error` 的用例要自己驱动瀑布。 */
+  const listeners = new Map()
   const ctx = {
     logger: {
       info: (msg) => { logs.push(['info', String(msg)]) },
       warn: (msg) => { logs.push(['warn', String(msg)]) },
       error: (msg) => { logs.push(['error', String(msg)]) },
     },
-    on: () => () => {},
+    on: (event, handler) => { listeners.set(event, handler); return () => listeners.delete(event) },
     effect: (fn) => { if (typeof fn === 'function') disposers.push(fn); return () => {} },
     inject: (deps, cb) => {
       // apply() 用 ctx.inject(['webServer'], scope => …) 挂 UI；桩里立刻回调，
@@ -61,28 +63,51 @@ function makeCtx() {
       return () => {}
     },
     interval: () => () => {},
-    timeout: () => () => {},
+    // 退避睡眠走 ctx.timeout，桩必须是真定时器：假定时器会让重试用例永远挂住。
+    timeout: (fn, ms) => { const timer = setTimeout(fn, ms); return () => clearTimeout(timer) },
     agents: { list: () => [] },
     sessions: {},
     logs,
     routes,
+    listeners,
     dispose: () => { for (const d of disposers) { try { d() } catch { /* 桩的清理失败与被测行为无关 */ } } },
   }
   return ctx
 }
 
+/**
+ * 假 agent + 假 session：`agent/request-error` 的用例靠它观察注入了什么。
+ * `ownEvents()` 返回空数组——重试链号由此从 1 起算，不需要真会话日志。
+ */
+function makeAgent(id = 'agent-under-test') {
+  const appended = []
+  const agent = {
+    id,
+    session: {
+      ownEvents: () => [],
+      append: (type, payload) => { appended.push({ type, payload }); return { seq: appended.length } },
+      surface: { nodes: [] },
+      eventAt: () => undefined,
+      deriveEventMessage: () => null,
+    },
+  }
+  // llm/retry 与 llm/retry-started 也走 session.append，只看注入的提示必须按类型筛。
+  agent.notices = () => appended.filter((entry) => entry.type === 'user/message')
+  return { agent, appended }
+}
+
 /** 在临时数据目录里跑一次 apply()，返回生效规则与写出的文件内容。 */
-function boot(rulesFileContent) {
+function boot(rulesFileContent, extraConfig) {
   const dir = mkdtempSync(join(tmpdir(), 'ler-selfcheck-'))
   const rulesFile = join(dir, 'rules.json')
   if (rulesFileContent !== undefined) writeFileSync(rulesFile, rulesFileContent)
   const ctx = makeCtx()
-  apply(ctx, { dataDir: dir })
+  apply(ctx, { dataDir: dir, ...extraConfig })
   const config = JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8'))
   const written = existsSync(rulesFile) ? readFileSync(rulesFile, 'utf8') : null
   ctx.dispose()
   rmSync(dir, { recursive: true, force: true })
-  return { rules: config.rules, source: config.rulesSource, written, input: rulesFileContent ?? null, logs: ctx.logs }
+  return { rules: config.rules, source: config.rulesSource, written, input: rulesFileContent ?? null, logs: ctx.logs, status: config }
 }
 
 /**
@@ -119,12 +144,12 @@ async function callRoute(handler, method, path, body) {
 }
 
 /** 在临时目录里启动一次 apply()，保留 ctx 与 dataDir 供用例发请求后检查落盘结果。 */
-function bootLive(rulesFileContent) {
+function bootLive(rulesFileContent, extraConfig) {
   const dir = mkdtempSync(join(tmpdir(), 'ler-selfcheck-live-'))
   const rulesFile = join(dir, 'rules.json')
   if (rulesFileContent !== undefined) writeFileSync(rulesFile, rulesFileContent)
   const ctx = makeCtx()
-  apply(ctx, { dataDir: dir })
+  apply(ctx, { dataDir: dir, ...extraConfig })
   const handler = routeHandlers(ctx.routes)
   const callJson = async (method, body) => {
     const out = await callRoute(handler, method, '/llm-error-retry/api/config', body)
@@ -307,6 +332,190 @@ await test('备用页把默认规则内联成 JSON 交给按钮，不靠宿主�
     const injected = /var DEFAULT_RULES = (\[.*?\]);/s.exec(out.raw)
     assert.notEqual(injected, null, '默认必须内联进页面脚本')
     assert.deepEqual(codesOf(JSON.parse(injected[1])), DEFAULT_CODES, '补丁行没写 config.rules 时，内联的就是代码内置的 8 条')
+  } finally {
+    live.close()
+  }
+})
+
+/**
+ * 驱动一次 `agent/request-error` 瀑布。
+ * @param {object} live - bootLive() 的返回值，从中取监听器。
+ * @param {object} agent - 假 agent。
+ * @param {object} payload - 事件载荷（turn / step / provider / failure）。
+ * @returns {Promise<{ action: unknown, nextCalls: number }>} 监听器返回值与 next() 被调用的次数。
+ */
+async function driveRequestError(live, agent, payload) {
+  const handler = live.ctx.listeners.get('agent/request-error')
+  assert.equal(typeof handler, 'function', 'apply() 应当注册 agent/request-error')
+  let nextCalls = 0
+  const next = () => { nextCalls += 1; return Promise.resolve('downstream') }
+  const action = await handler({ agent, signal: undefined, ...payload }, next)
+  return { action, nextCalls }
+}
+
+/** 「思考陷入病态重复」的一次典型失败：code 与报文两路都命中。 */
+const LOOP_FAILURE = { code: 'REASONING_LOOP', message: '模型X陷入病态重复，已中止本轮（**不是**输出 token 上限）。' }
+
+await test('reasoningLoop 缺省时用内置文案，且能校验到坏值', () => {
+  const resolved = validateReasoningLoop(undefined)
+  assert.equal(resolved.enabled, true)
+  assert.equal(resolved.maxNotices, 1)
+  assert.match(resolved.text, /换一种思路/)
+  assert.throws(() => validateReasoningLoop({ maxNotices: 0 }), /maxNotices/)
+  assert.throws(() => validateReasoningLoop({ maxNotices: 11 }), /maxNotices/)
+  assert.throws(() => validateReasoningLoop({ enabled: 'yes' }), /enabled/)
+  assert.throws(() => validateReasoningLoop({ text: '   ' }), /text/)
+})
+
+await test('病态重复先注入配置的回复内容，再按规则重试', async () => {
+  const live = bootLive(undefined, {
+    rules: [{ code: 'msg~病态重复', delayMs: 100, maxRetries: 5 }],
+    reasoningLoop: { enabled: true, maxNotices: 2, text: '不要重复刚才那段推理。' },
+  })
+  try {
+    const { agent, appended } = makeAgent()
+    const { action } = await driveRequestError(live, agent, { turn: 1, step: 1, provider: 'p1', failure: LOOP_FAILURE })
+    assert.deepEqual(action, { kind: 'retry' }, '命中规则就该原地重试')
+    const notice = agent.notices()[0]
+    assert.notEqual(notice, undefined, '重试前必须先追加一条模型可见的提示')
+    assert.equal(notice.payload.content[0].text, '不要重复刚才那段推理。', '注入的必须是配置的那段文字')
+    assert.equal(notice.payload.source.kind, 'llm-error-retry-loop-notice')
+  } finally {
+    live.close()
+  }
+})
+
+await test('注入满 maxNotices 条后不再重试，直接放行给下游路由', async () => {
+  const live = bootLive(undefined, {
+    rules: [{ code: 'msg~病态重复', delayMs: 100, maxRetries: 5 }],
+    reasoningLoop: { enabled: true, maxNotices: 1, text: '换一种思路。' },
+  })
+  try {
+    const { agent } = makeAgent()
+    const first = await driveRequestError(live, agent, { turn: 1, step: 1, provider: 'p1', failure: LOOP_FAILURE })
+    assert.deepEqual(first.action, { kind: 'retry' })
+    assert.equal(agent.notices().length, 1)
+    const second = await driveRequestError(live, agent, { turn: 1, step: 1, provider: 'p1', failure: LOOP_FAILURE })
+    assert.equal(second.action, 'downstream', '提示用完就该交给下游换模型')
+    assert.equal(second.nextCalls, 1, '放行必须真的调 next()：返回 undefined 会短路整条链')
+    assert.equal(agent.notices().length, 1, '达到上限后不许再注入')
+  } finally {
+    live.close()
+  }
+})
+
+await test('病态重复的注入计数按轮重置', async () => {
+  const live = bootLive(undefined, {
+    rules: [{ code: 'msg~病态重复', delayMs: 100, maxRetries: 5 }],
+    reasoningLoop: { enabled: true, maxNotices: 1, text: '换一种思路。' },
+  })
+  try {
+    const { agent } = makeAgent()
+    await driveRequestError(live, agent, { turn: 1, step: 1, provider: 'p1', failure: LOOP_FAILURE })
+    await driveRequestError(live, agent, { turn: 1, step: 1, provider: 'p1', failure: LOOP_FAILURE })
+    assert.equal(agent.notices().length, 1)
+    const fresh = await driveRequestError(live, agent, { turn: 2, step: 1, provider: 'p1', failure: LOOP_FAILURE })
+    assert.deepEqual(fresh.action, { kind: 'retry' }, '换了新轮，提示预算应当重新给')
+    assert.equal(agent.notices().length, 2)
+  } finally {
+    live.close()
+  }
+})
+
+await test('关掉 reasoningLoop 后不注入任何内容，只按规则重试', async () => {
+  const live = bootLive(undefined, {
+    rules: [{ code: 'msg~病态重复', delayMs: 100, maxRetries: 5 }],
+    reasoningLoop: { enabled: false, maxNotices: 1, text: '不该出现。' },
+  })
+  try {
+    const { agent } = makeAgent()
+    const { action } = await driveRequestError(live, agent, { turn: 1, step: 1, provider: 'p1', failure: LOOP_FAILURE })
+    assert.deepEqual(action, { kind: 'retry' })
+    assert.deepEqual(agent.notices(), [], '关掉后不许往会话里塞提示')
+  } finally {
+    live.close()
+  }
+})
+
+await test('code 被改写成 UNKNOWN 时，靠报文里的「病态重复」仍然命中', async () => {
+  const live = bootLive(undefined, {
+    rules: [{ code: 'msg~病态重复', delayMs: 100, maxRetries: 5 }],
+    reasoningLoop: { enabled: true, maxNotices: 1, text: '换一种思路。' },
+  })
+  try {
+    const { agent } = makeAgent()
+    const { action } = await driveRequestError(live, agent, {
+      turn: 1, step: 1, provider: 'p1',
+      failure: { code: 'UNKNOWN', message: '模型Y陷入病态重复，已中止本轮。' },
+    })
+    assert.deepEqual(action, { kind: 'retry' }, '中间层抹掉机器码时仍要认得出来')
+    assert.equal(agent.notices().length, 1)
+  } finally {
+    live.close()
+  }
+})
+
+await test('别的失败不触发病态重复的注入', async () => {
+  const live = bootLive(undefined, {
+    rules: [{ code: '429', delayMs: 100, maxRetries: 5 }],
+    reasoningLoop: { enabled: true, maxNotices: 1, text: '不该出现。' },
+  })
+  try {
+    const { agent } = makeAgent()
+    const { action } = await driveRequestError(live, agent, {
+      turn: 1, step: 1, provider: 'p1',
+      failure: { code: 'RATE_LIMIT', status: 429, message: 'rate limit exceeded' },
+    })
+    assert.deepEqual(action, { kind: 'retry' }, '429 仍然按规则重试')
+    assert.deepEqual(agent.notices(), [], '限流不该收到「换一种思路」的提示')
+  } finally {
+    live.close()
+  }
+})
+
+await test('GET/POST 带 reasoningLoop，保存后写进 rules.json 并在重启后生效', async () => {
+  const live = bootLive(undefined, { reasoningLoop: { enabled: true, maxNotices: 1, text: '部署默认。' } })
+  let saved
+  try {
+    const got = await live.call('GET')
+    assert.equal(got.body.reasoningLoop.text, '部署默认。', '补丁行的值要先出现在界面上')
+    const post = await live.call('POST', {
+      rules: [{ code: 'msg~病态重复', delayMs: 100, maxRetries: 5 }],
+      reasoningLoop: { enabled: false, maxNotices: 3, text: '界面改过。' },
+    })
+    assert.equal(post.status, 200)
+    saved = live.readFile()
+  } finally {
+    live.close()
+  }
+  assert.deepEqual(JSON.parse(saved).reasoningLoop, { enabled: false, maxNotices: 3, text: '界面改过。' })
+  const restarted = boot(saved)
+  assert.deepEqual(restarted.status.reasoningLoop, { enabled: false, maxNotices: 3, text: '界面改过。' }, '重启后必须沿用界面保存的那份')
+})
+
+await test('POST 坏 reasoningLoop 报 400，且不动已生效的文件', async () => {
+  const live = bootLive(undefined, { reasoningLoop: { enabled: true, maxNotices: 1, text: '部署默认。' } })
+  try {
+    const before = live.readFile()
+    const out = await live.call('POST', { rules: [], reasoningLoop: { maxNotices: 99 } })
+    assert.equal(out.status, 400)
+    assert.match(String(out.body.error), /maxNotices/)
+    assert.equal(live.readFile(), before, '校验失败不许落盘')
+  } finally {
+    live.close()
+  }
+})
+
+await test('备用页把默认回复内容内联进脚本，且不会被 </script> 截断', async () => {
+  const tricky = '换一种思路</script><script>alert(1)</script>'
+  const live = bootLive(undefined, { reasoningLoop: { enabled: true, maxNotices: 2, text: tricky } })
+  try {
+    const out = await live.callPath('GET', '/llm-error-retry')
+    assert.equal(out.status, 200)
+    assert.equal([...out.raw.matchAll(/<\/script>\s*<script>alert\(1\)/g)].length, 0, '用户文本里的 </script> 不许原样落地')
+    const injected = /var DEFAULT_LOOP_TEXT = "(.*?)";/s.exec(out.raw)
+    assert.notEqual(injected, null, '默认回复内容必须内联，页面脚本才能初始化和「恢复默认」')
+    assert.equal(JSON.parse('"' + injected[1] + '"'), tricky, '转义后解析回来必须还是原文')
   } finally {
     live.close()
   }
