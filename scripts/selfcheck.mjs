@@ -169,8 +169,8 @@ function bootLive(rulesFileContent, extraConfig) {
 const codesOf = (rules) => rules.map((rule) => rule.code)
 const DEFAULT_CODES = codesOf(DEFAULT_RULES)
 
-await test('DEFAULT_RULES 里有 8 条，码值不重复', () => {
-  assert.equal(DEFAULT_RULES.length, 8)
+await test('DEFAULT_RULES 里有 9 条，码值不重复', () => {
+  assert.equal(DEFAULT_RULES.length, 9)
   assert.equal(new Set(DEFAULT_CODES.map((c) => c.toUpperCase())).size, DEFAULT_RULES.length)
 })
 
@@ -246,7 +246,7 @@ await test('挂载日志会说明这次迁移补了几条', () => {
   const out = boot(JSON.stringify({ rules: [{ code: '402', delayMs: 10000, maxRetries: 5 }] }))
   const line = out.logs.map(([, msg]) => msg).find((msg) => msg.includes('已补入'))
   assert.notEqual(line, undefined, '静默迁移会让「怎么突然多出 8 行」无从解释')
-  assert.match(line, /已补入 8 条/)
+  assert.match(line, /已补入 9 条/)
 })
 
 await test('GET 配置把默认规则一并交给界面', async () => {
@@ -254,7 +254,7 @@ await test('GET 配置把默认规则一并交给界面', async () => {
   try {
     const out = await live.call('GET')
     assert.equal(out.status, 200)
-    assert.deepEqual(codesOf(out.body.rules), ['402', ...DEFAULT_CODES], '列表里必须有那 8 条默认')
+    assert.deepEqual(codesOf(out.body.rules), ['402', ...DEFAULT_CODES], '列表里必须有那 9 条默认')
     assert.deepEqual(codesOf(out.body.defaults), DEFAULT_CODES, '「恢复默认规则」按钮靠这个字段')
   } finally {
     live.close()
@@ -331,7 +331,7 @@ await test('备用页把默认规则内联成 JSON 交给按钮，不靠宿主�
     assert.equal(refs, declares + 1, '除声明外只该在「恢复内置默认」里读它一次；多出来的引用就是宿主作用域泄漏')
     const injected = /var DEFAULT_RULES = (\[.*?\]);/s.exec(out.raw)
     assert.notEqual(injected, null, '默认必须内联进页面脚本')
-    assert.deepEqual(codesOf(JSON.parse(injected[1])), DEFAULT_CODES, '补丁行没写 config.rules 时，内联的就是代码内置的 8 条')
+    assert.deepEqual(codesOf(JSON.parse(injected[1])), DEFAULT_CODES, '补丁行没写 config.rules 时，内联的就是代码内置的 9 条')
   } finally {
     live.close()
   }

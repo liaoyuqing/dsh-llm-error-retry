@@ -95,7 +95,20 @@
  * 日志续——扫同一 session 已持久化的 llm/retry-started 事件得出链号与 retryId，
  * 会话因此可以被正常打开、重放。
  *
- * 0.22.0（本版）：新增「思考陷入病态重复」的可配置回复内容（config.reasoningLoop）。
+ * 0.23.0（本版）：新增「空响应幽灵文案」剥离（config.emptyResponseGhost）。上游网关
+ * （crowllm/逆向 DeepSeek 网页链路实测）偶尔把「模型空转」占位文案当正文回：正常
+ * finish + usage 收尾之后，追加一条 content='The model returned an empty response.
+ * Please retry.'（有时不带尾句）的 delta。这句话作为**成功响应的正文**到达——
+ * stopReason 非 error，pi-ai 内置重试（只对 error 生效）与 request-error 瀑布都够不着；
+ * pi-ai 的 EMPTY_RESPONSE 判定（mapStopReason）只认「stop 且无内容块」，有这句占位
+ * 文本就判不上，于是它被存进对话、占位话术学进上下文。处置在 llm/stream 层：文本块
+ * 整块缓冲到 block-end 按全文逐字判定（幽灵可能分多个增量到达），命中即整块丢弃；
+ * 剥离后整步无内容且 finish 为 stop/tool-calls 时合成 EMPTY_RESPONSE 错误 finish，
+ * 走宿主失败路径交给规则引擎（默认规则含 `EMPTY_RESPONSE` 5s×5）。保留了工具调用时
+ * 只剥文本不合成——工具循环照常回喂，不耗重试预算。判定是逐字精确匹配，模型自己
+ * 复述这类句子不会被剥。关掉它（enabled: false）退回原样透传。
+ *
+ * 0.22.0：新增「思考陷入病态重复」的可配置回复内容（config.reasoningLoop）。
  * 适配器的思考循环守卫（dsh-providers-hub 的 sse loop guard）以机器码 REASONING_LOOP
  * 中止本轮时，先把一条可编辑的提示追加进会话（说明上一轮那段推理在打转、要换一种思路），
  * 再照常按规则决定是否原地重试；同一条链上注入到 maxNotices 之后不再重试，直接放行给
@@ -151,6 +164,7 @@ export const DEFAULT_RULES = [
   { code: '524', delayMs: 5_000, maxRetries: 5 },
   { code: 'msg~病态重复', delayMs: 5_000, maxRetries: 5 },
   { code: 'TIMEOUT', delayMs: 5_000, maxRetries: 5 },
+  { code: 'EMPTY_RESPONSE', delayMs: 5_000, maxRetries: 5 },
 ]
 const MIN_DELAY_MS = 100
 /** 规则 delayMs 与 maxTokens.delayMs 的允许上限（配置校验用）。 */
@@ -174,6 +188,22 @@ const MIN_FIRST_TOKEN_TIMEOUT_MS = 1_000
 const MAX_FIRST_TOKEN_TIMEOUT_MS = 3_600_000
 /** 算作「模型已经开口」的 chunk：文本、思考、工具调用增量都算输出。 */
 const FIRST_TOKEN_CHUNKS = new Set(['text-delta', 'reasoning-delta', 'tool-call-delta'])
+/**
+ * 上游把「模型空转」占位文案当正文回（0.23.0 新增，见文件头）。crowllm/逆向 DeepSeek
+ * 网页链路实测（2026-12-04）：finish_reason=tool_calls + usage 正常收尾之后，追加一条
+ * content='The model returned an empty response. Please retry.' 的 delta（有时不带
+ * 尾句），这句话作为**成功响应的正文**到达——stopReason 非 error，pi-ai 内置重试与
+ * request-error 瀑布都够不着；pi-ai 的 EMPTY_RESPONSE 判定（mapStopReason）只认
+ * 「stop 且无内容块」，有这句占位文本就判不上，于是它被存进对话、占位话术学进上下文。
+ * 逐字匹配（trim + 小写）这些已知话术；不在清单里的模型输出一律不动——宁可漏放一次
+ * 占位，不误伤真内容（模型自己复述这类句子不会被剥）。
+ */
+const GHOST_TEXTS = new Set([
+  'the model returned an empty response. please retry.',
+  'the model returned an empty response.',
+])
+/** 空响应幽灵文案的判定与处置配置：enabled 剥离开关；synthetic 剥离后整步无内容时合成 EMPTY_RESPONSE 错误。 */
+const DEFAULT_EMPTY_RESPONSE_GHOST = { enabled: true, synthetic: true }
 /**
  * 「当前模型不支持多模态」失败的兜底：不把这次失败直接抛给用户。
  * 处置两步，都在本轮内完成，轮次继续跑而不是以 error 收尾：
@@ -399,6 +429,24 @@ export function validateFirstTokenTimeout(input) {
     throw new Error(`llm-error-retry: firstTokenTimeout.timeoutMs must be a number within ${MIN_FIRST_TOKEN_TIMEOUT_MS}..${MAX_FIRST_TOKEN_TIMEOUT_MS}`)
   }
   return { enabled, timeoutMs }
+}
+
+/**
+ * Validate the `emptyResponseGhost` deployment setting.
+ * @param {unknown} input - raw value from the patch row or rules file.
+ * @returns {{ enabled: boolean, synthetic: boolean }} a resolved setting.
+ * @throws {Error} when a supplied value is of the wrong type.
+ */
+export function validateEmptyResponseGhost(input) {
+  if (input === undefined || input === null) return { ...DEFAULT_EMPTY_RESPONSE_GHOST }
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('llm-error-retry: emptyResponseGhost must be an object of { enabled, synthetic }')
+  }
+  const enabled = input.enabled === undefined ? DEFAULT_EMPTY_RESPONSE_GHOST.enabled : input.enabled
+  if (typeof enabled !== 'boolean') throw new Error('llm-error-retry: emptyResponseGhost.enabled must be a boolean')
+  const synthetic = input.synthetic === undefined ? DEFAULT_EMPTY_RESPONSE_GHOST.synthetic : input.synthetic
+  if (typeof synthetic !== 'boolean') throw new Error('llm-error-retry: emptyResponseGhost.synthetic must be a boolean')
+  return { enabled, synthetic }
 }
 
 /**
@@ -987,6 +1035,7 @@ export function apply(ctx, config = {}) {
   const yamlFirstToken = validateFirstTokenTimeout(config.firstTokenTimeout)
   const yamlNotMultimodal = validateNotMultimodal(config.notMultimodal)
   const yamlReasoningLoop = validateReasoningLoop(config.reasoningLoop)
+  const yamlGhost = validateEmptyResponseGhost(config.emptyResponseGhost)
 
   let rules = yamlRules
   let rulesSource = 'yaml-default'
@@ -998,6 +1047,8 @@ export function apply(ctx, config = {}) {
   let firstTokenTimeout = yamlFirstToken
   /** 不支持多模态时的自动提示：界面保存值优先于补丁行，保存后即时生效。 */
   let notMultimodal = yamlNotMultimodal
+  /** 空响应幽灵文案的判定与处置：界面保存值优先于补丁行，保存后即时生效。 */
+  let ghost = yamlGhost
   /** 思考陷入病态重复时的自动提示：界面保存值优先于补丁行，保存后即时生效。 */
   let reasoningLoop = yamlReasoningLoop
 
@@ -1020,12 +1071,13 @@ export function apply(ctx, config = {}) {
       firstTokenTimeout,
       notMultimodal,
       reasoningLoop,
+      emptyResponseGhost: ghost,
     }, null, 2))
   }
 
   function loadRulesFile() {
     try {
-      if (!existsSync(rulesFile)) { rules = yamlRules; rulesSource = 'yaml-default'; honorRetryAfterMaxMs = yamlHonorRetryAfter; firstTokenTimeout = yamlFirstToken; notMultimodal = yamlNotMultimodal; reasoningLoop = yamlReasoningLoop; return }
+      if (!existsSync(rulesFile)) { rules = yamlRules; rulesSource = 'yaml-default'; honorRetryAfterMaxMs = yamlHonorRetryAfter; firstTokenTimeout = yamlFirstToken; notMultimodal = yamlNotMultimodal; reasoningLoop = yamlReasoningLoop; ghost = yamlGhost; return }
       const parsed = JSON.parse(readFileSync(rulesFile, 'utf8'))
       // 设置单独校验：坏值只忽略它自己，不连累规则整体回落到 yaml 默认。
       if (parsed.honorRetryAfterMaxMs !== undefined) {
@@ -1039,6 +1091,9 @@ export function apply(ctx, config = {}) {
       }
       if (parsed.reasoningLoop !== undefined) {
         try { reasoningLoop = validateReasoningLoop(parsed.reasoningLoop) } catch {}
+      }
+      if (parsed.emptyResponseGhost !== undefined) {
+        try { ghost = validateEmptyResponseGhost(parsed.emptyResponseGhost) } catch {}
       }
 
       const fileRules = validateRules(parsed.rules)
@@ -1063,6 +1118,7 @@ export function apply(ctx, config = {}) {
       firstTokenTimeout = yamlFirstToken
       notMultimodal = yamlNotMultimodal
       reasoningLoop = yamlReasoningLoop
+      ghost = yamlGhost
 
       rulesSource = 'yaml-default（覆盖文件被忽略：' + String((error && error.message) || error) + '）'
     }
@@ -1615,6 +1671,120 @@ export function apply(ctx, config = {}) {
     }
   })()
 
+  // ---- 空响应幽灵文案（0.23.0）。上游把占位话术当正文回：正常 finish 之后再流出
+  // 一段 text-delta/block-end。处置必须在流层做——比 agent/assistant-stream（宿主已
+  // 消费完、只剩记录）更早，比改 pi-ai 的 EMPTY_RESPONSE 判定（改不动 node_modules
+  // 内的另一包）可行。剥离策略：
+  //   1. 文本块整块缓冲到 block-end 按全文判定（幽灵可能分多个增量到达，单段逐字
+  //      匹配抓不到；也可能幽灵增量后面同块又跟正文），全文恰为 GHOST_TEXTS 之一
+  //     （trim + 小写）→ 整块丢弃（含 block-start）；否则按原顺序补发 start/deltas/end。
+  //      文本块本身很短（占位话术十几个字），缓冲不构成内存压力。
+  //   2. synthetic 开启时：若整步因此变得没有任何内容（无工具调用、无保留正文、无思考）
+  //      且 finish 是 stop/tool-calls，把 finish 改写成 EMPTY_RESPONSE 错误，走宿主
+  //      失败路径 → agent/request-error → 规则引擎按 `EMPTY_RESPONSE` 规则重试。
+  //      replayState 必须去掉：replay 校验按块数比对（replay.ts「block count does not
+  //      match assistant content」），剥掉文本块后旧 envelope 已失配；错误 finish 不会
+  //      被重放，直接丢弃该字段最稳。
+  //   3. 保留了工具调用时只剥幽灵文本、不合成错误——工具循环照常回喂，不耗重试预算。
+  // 挂载顺序刻意在首字超时**之后**（waterfall 后注册者先包外层）：ghost 先包住
+  // firstToken 的流，缓冲逻辑按原始 chunk（含 block-start）工作；纯幽灵流对 firstToken
+  // 是「有首字」，首字计时在 ghost 的剥离之后早已解除，两者互不干扰。
+  const ghostText = (text) => {
+    if (typeof text !== 'string') return false
+    return GHOST_TEXTS.has(text.trim().toLowerCase())
+  }
+
+  const stripGhostText = (inner, synthetic, sessionRef) => (async function* () {
+    const iterator = inner[Symbol.asyncIterator]()
+    let sawToolCall = false
+    let sawKeptText = false
+    let sawReasoning = false
+    /** index -> { start, deltas: string[] } 整块缓冲中的文本块 */
+    const bufferedText = new Map()
+    let finishChunk = null
+    try {
+      for await (const chunk of iterator) {
+        if (chunk === null || typeof chunk !== 'object') { yield chunk; continue }
+        if (chunk.type === 'block-start' && chunk.blockType === 'text') {
+          bufferedText.set(chunk.index, { start: chunk, deltas: [] })
+          continue
+        }
+        if (chunk.type === 'text-delta') {
+          const buf = bufferedText.get(chunk.index)
+          if (buf !== undefined) { buf.deltas.push(chunk.text ?? ''); continue }
+          // 无 start 的孤立增量（delta-only 协议）：按单段判定，是幽灵就丢。
+          if (ghostText(chunk.text)) continue
+          sawKeptText = true
+          yield chunk
+          continue
+        }
+        if (chunk.type === 'block-end' && chunk.block?.type === 'text') {
+          const buf = bufferedText.get(chunk.index)
+          bufferedText.delete(chunk.index)
+          if (buf === undefined) {
+            // delta-only 协议：没有 start 也没有缓冲，按全文判定。
+            if (ghostText(chunk.block.text)) continue
+            sawKeptText = true
+            yield chunk
+            continue
+          }
+          const full = buf.deltas.join('')
+          if (ghostText(full) || ghostText(chunk.block.text)) continue // 整块丢弃
+          sawKeptText = true
+          yield buf.start
+          for (const d of buf.deltas) yield { type: 'text-delta', index: chunk.index, text: d }
+          yield chunk
+          continue
+        }
+        if (chunk.type === 'reasoning-delta') sawReasoning = true
+        if (chunk.type === 'tool-call-delta') sawToolCall = true
+        if (chunk.type === 'finish') { finishChunk = chunk; continue }
+        yield chunk
+      }
+      // 流结束仍有未收尾的缓冲块（上游异常截断）：按已有全文仲裁。
+      for (const [index, buf] of bufferedText) {
+        const full = buf.deltas.join('')
+        if (ghostText(full)) continue
+        sawKeptText = true
+        yield buf.start
+        for (const d of buf.deltas) yield { type: 'text-delta', index, text: d }
+      }
+      bufferedText.clear()
+      if (finishChunk !== null) {
+        const kind = finishChunk.reason?.kind
+        const keptAny = sawToolCall || sawKeptText || sawReasoning
+        if (synthetic && !keptAny && (kind === 'stop' || kind === 'tool-calls')) {
+          const { replayState: _drop, ...finishWithoutReplay } = finishChunk
+          record({ type: 'ghost-empty-stripped', agent: shortId(sessionRef ?? 'stream'), finish: kind, synthetic: true })
+          ctx.logger.warn(`llm-error-retry: 上游占位文案已剥离，整步无内容，合成 EMPTY_RESPONSE（原 finish: ${kind}）`)
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: 'EMPTY_RESPONSE',
+                message: `上游把「模型空转」占位文案当正文回，剥离后整步无内容（原 finish: ${kind}）`,
+              },
+            },
+          }
+          return
+        }
+        if (keptAny) {
+          record({ type: 'ghost-text-stripped', agent: shortId(sessionRef ?? 'stream'), finish: kind, keptContent: true })
+        }
+        yield finishChunk
+      }
+    } finally {
+      const close = iterator.return?.bind(iterator)
+      if (close !== undefined) {
+        try {
+          const closing = close()
+          if (closing !== undefined && typeof closing.then === 'function') closing.then(undefined, () => {})
+        } catch {}
+      }
+    }
+  })()
+
   const disposeFirstToken = ctx.on('llm/stream', (options, next) => {
     if (disposed || !firstTokenTimeout.enabled || firstTokenTimeout.timeoutMs <= 0) return next()
     if (options === null || typeof options !== 'object') return next()
@@ -1630,6 +1800,17 @@ export function apply(ctx, config = {}) {
       record({ type: 'first-token-timeout', agent: shortId(options.sessionId), provider, model, timeoutMs })
       ctx.logger.warn(`llm-error-retry: ${provider}/${model} 首字超时：${Math.round(timeoutMs / 1000)}s 内没有收到任何输出，中断本次请求`)
     })
+  }, { global: true })
+
+  const disposeGhostStrip = ctx.on('llm/stream', (options, next) => {
+    if (disposed || !ghost.enabled) return next()
+    if (options === null || typeof options !== 'object') return next()
+    // 只约束 agent 主请求：compaction / session-title 显式带 purpose（压缩中途被打断会
+    // 伤上下文），没有 sessionId 的零散调用也无从归属。
+    if (options.purpose !== undefined || options.sessionId === undefined) return next()
+    const inner = next()
+    if (inner === null || inner === undefined || typeof inner[Symbol.asyncIterator] !== 'function') return inner
+    return stripGhostText(inner, ghost.synthetic, options.sessionId)
   }, { global: true })
 
   // ---- 网页配置界面。响应绝不手写 content-length（gzip 中间件冲突）；
@@ -1764,6 +1945,7 @@ export function apply(ctx, config = {}) {
     disposeTurnStopping()
     disposeSessionWatch()
     disposeFirstToken()
+    disposeGhostStrip()
     if (routeDisposer !== null) routeDisposer()
     for (const wake of waiters) wake(false)
     waiters.clear()
