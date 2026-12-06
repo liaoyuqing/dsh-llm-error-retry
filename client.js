@@ -26,6 +26,8 @@ window.__ModuleLoader__.load({
         "not-multimodal": "不支持多模态，已省略图片并重发",
         "not-multimodal-skip": "不支持多模态，已达提示上限",
         "reasoning-loop": "思考陷入病态重复，已注入提示",
+        "ghost-text-stripped": "已剥离上游空响应占位文案（保留内容）",
+        "ghost-empty-stripped": "已剥离占位文案，整步无内容，合成 EMPTY_RESPONSE 重试",
         "reasoning-loop-skip": "思考重复，已达提示上限，交给路由",
       };
       var S = {
@@ -71,12 +73,13 @@ window.__ModuleLoader__.load({
       function getJson() {
         return fetch(API, { credentials: "same-origin", cache: "no-store" }).then(readConfigResponse);
       }
-      function postRules(rules, honorRetryAfterMaxMs, firstTokenTimeout, notMultimodal, reasoningLoop) {
+      function postRules(rules, honorRetryAfterMaxMs, firstTokenTimeout, notMultimodal, reasoningLoop, emptyResponseGhost) {
         var payload = { rules: rules };
         if (honorRetryAfterMaxMs !== undefined) payload.honorRetryAfterMaxMs = honorRetryAfterMaxMs;
         if (firstTokenTimeout !== undefined) payload.firstTokenTimeout = firstTokenTimeout;
         if (notMultimodal !== undefined) payload.notMultimodal = notMultimodal;
         if (reasoningLoop !== undefined) payload.reasoningLoop = reasoningLoop;
+        if (emptyResponseGhost !== undefined) payload.emptyResponseGhost = emptyResponseGhost;
         return fetch(API, {
           method: "POST", credentials: "same-origin", cache: "no-store",
           headers: { "content-type": "application/json" },
@@ -119,6 +122,8 @@ window.__ModuleLoader__.load({
         if (!cfg || cfg.enabled !== true) return "已关闭：只按规则表重试，不追加回复内容";
         return "每轮最多注入 " + (Number(cfg.maxNotices) || 1) + " 条，之后交给路由换模型";
       }
+      /** 空响应幽灵文案剥离的默认配置（与 host.mjs 的 DEFAULT_EMPTY_RESPONSE_GHOST 同步）。 */
+      var DEFAULT_GHOST = { enabled: true, synthetic: true };
       var DEFAULT_LOOP = {
         enabled: true,
         maxNotices: 1,
@@ -139,7 +144,7 @@ window.__ModuleLoader__.load({
       }
 
       function Section() {
-        var snapPair = React.useState({ loading: true, rules: [], defaults: [], activity: [], waiting: 0, source: "", error: "", notice: "", honorRetryAfterMaxMs: 0, firstTokenTimeout: { enabled: true, timeoutMs: 90000 }, notMultimodal: { enabled: true, offloadImages: true, maxNotices: 3 }, reasoningLoop: DEFAULT_LOOP });
+        var snapPair = React.useState({ loading: true, rules: [], defaults: [], activity: [], waiting: 0, source: "", error: "", notice: "", honorRetryAfterMaxMs: 0, firstTokenTimeout: { enabled: true, timeoutMs: 90000 }, notMultimodal: { enabled: true, offloadImages: true, maxNotices: 3 }, reasoningLoop: DEFAULT_LOOP, emptyResponseGhost: DEFAULT_GHOST });
         var snap = snapPair[0]; var setSnap = snapPair[1];
         var draftPair = React.useState(null);
         var draft = draftPair[0]; var setDraft = draftPair[1];
@@ -165,11 +170,12 @@ window.__ModuleLoader__.load({
                 firstTokenTimeout: cfg.firstTokenTimeout || { enabled: true, timeoutMs: 90000 },
                 notMultimodal: cfg.notMultimodal || { enabled: true, offloadImages: true, maxNotices: 3 },
                 reasoningLoop: cfg.reasoningLoop || DEFAULT_LOOP,
+                emptyResponseGhost: cfg.emptyResponseGhost || DEFAULT_GHOST,
               };
             });
           }).catch(function (e) {
             setSnap(function (prev) {
-              return { loading: false, rules: prev.rules, defaults: prev.defaults, activity: prev.activity, waiting: 0, source: prev.source, error: String((e && e.message) || e), notice: prev.notice, honorRetryAfterMaxMs: prev.honorRetryAfterMaxMs, firstTokenTimeout: prev.firstTokenTimeout, notMultimodal: prev.notMultimodal, reasoningLoop: prev.reasoningLoop };
+              return { loading: false, rules: prev.rules, defaults: prev.defaults, activity: prev.activity, waiting: 0, source: prev.source, error: String((e && e.message) || e), notice: prev.notice, honorRetryAfterMaxMs: prev.honorRetryAfterMaxMs, firstTokenTimeout: prev.firstTokenTimeout, notMultimodal: prev.notMultimodal, reasoningLoop: prev.reasoningLoop, emptyResponseGhost: prev.emptyResponseGhost };
             });
           });
         }
@@ -190,7 +196,11 @@ window.__ModuleLoader__.load({
         var nmDirty = nmDraft !== null;
         var loop = loopDraft !== null ? loopDraft : snap.reasoningLoop;
         var loopDirty = loopDraft !== null;
-        var dirtyTotal = dirty || honorDirty || firstDirty || nmDirty || loopDirty;
+        var ghostPair = React.useState(null);
+        var ghostDraft = ghostPair[0]; var setGhostDraft = ghostPair[1];
+        var ghost = ghostDraft !== null ? ghostDraft : snap.emptyResponseGhost;
+        var ghostDirty = ghostDraft !== null;
+        var dirtyTotal = dirty || honorDirty || firstDirty || nmDirty || loopDirty || ghostDirty;
 
         function base() { return cloneRules(draft !== null ? draft : snap.rules); }
         function updateRow(i, field, value) {
@@ -212,17 +222,17 @@ window.__ModuleLoader__.load({
           setDraft(defaults);
           setNotice("已填入默认规则 " + defaults.length + " 条；点「保存」后生效");
         }
-        function setNotice(notice) { setSnap(function (prev) { return { loading: false, rules: prev.rules, defaults: prev.defaults, activity: prev.activity, waiting: prev.waiting, source: prev.source, error: "", notice: notice, honorRetryAfterMaxMs: prev.honorRetryAfterMaxMs, firstTokenTimeout: prev.firstTokenTimeout, notMultimodal: prev.notMultimodal, reasoningLoop: prev.reasoningLoop }; }); }
+        function setNotice(notice) { setSnap(function (prev) { return { loading: false, rules: prev.rules, defaults: prev.defaults, activity: prev.activity, waiting: prev.waiting, source: prev.source, error: "", notice: notice, honorRetryAfterMaxMs: prev.honorRetryAfterMaxMs, firstTokenTimeout: prev.firstTokenTimeout, notMultimodal: prev.notMultimodal, reasoningLoop: prev.reasoningLoop, emptyResponseGhost: prev.emptyResponseGhost }; }); }
         function save() {
           var payload = rows
             .filter(function (r) { return String(r.code).trim() !== ""; })
             .map(function (r) { return { code: String(r.code).trim(), delayMs: r.delayMs, maxRetries: r.maxRetries }; });
-          postRules(payload, honorMs, first, nm, loop).then(function (res) {
-            if (res && res.ok) { setDraft(null); setHonorDraft(null); setFirstDraft(null); setNmDraft(null); setLoopDraft(null); setNotice("已保存，立即生效并持久化"); pull(true); }
+          postRules(payload, honorMs, first, nm, loop, ghost).then(function (res) {
+            if (res && res.ok) { setDraft(null); setHonorDraft(null); setFirstDraft(null); setNmDraft(null); setLoopDraft(null); setGhostDraft(null); setNotice("已保存，立即生效并持久化"); pull(true); }
             else { setNotice("保存失败：" + ((res && res.error) || "未知错误")); }
           }).catch(function (e) { setNotice("保存失败：" + String((e && e.message) || e)); });
         }
-        function discard() { setDraft(null); setHonorDraft(null); setFirstDraft(null); setNmDraft(null); setLoopDraft(null); }
+        function discard() { setDraft(null); setHonorDraft(null); setFirstDraft(null); setNmDraft(null); setLoopDraft(null); setGhostDraft(null); }
 
         try {
           var e = React.createElement;
@@ -235,6 +245,7 @@ window.__ModuleLoader__.load({
             + " ｜ 首字超时 " + (first.enabled === false ? "已关闭" : Math.round(first.timeoutMs / 1000) + "s")
             + " ｜ 多模态 " + (nm.enabled === false ? "已关闭" : (nm.offloadImages === false ? "仅提示 " : "省略图片+提示 ") + nm.maxNotices + " 条/轮")
             + " ｜ 病态重复 " + (loop.enabled === false ? "仅按规则重试" : "先提示再重试 " + loop.maxNotices + " 条/轮")
+            + " ｜ 空响应剥离 " + (ghost.enabled === false ? "已关闭" : (ghost.synthetic === false ? "仅剥离" : "剥离+合成重试"))
             + " ｜ 来源：" + (snap.source === "file" ? "本界面保存" : "cordis.patch.yml 默认值")
             + " ｜ 可恢复默认 " + snap.defaults.length + " 条"
           )));
@@ -377,6 +388,31 @@ window.__ModuleLoader__.load({
             }),
             e("div", { style: S.settingsHelp, key: "h" },
               "上游的思考循环守卫判出「模型陷入病态重复」时会以机器码 REASONING_LOOP 中止本轮。开启后不把这次失败直接抛给用户：先把上面这段内容作为一条模型可见的消息追加进会话（说明上一轮在打转、要换一种思路），再按规则表决定是否同一步重发；本轮注入到上限后不再重试，交给模型路由换模型续跑。关掉 = 只按规则表重试，不追加任何内容。范围 1–10 条。")));
+          children.push(e("div", { style: S.settings, key: "ghost" },
+            e("div", { style: S.settingsTitle, key: "ghostt" }, "空响应占位文案剥离"),
+            e("div", { style: S.settingsRow, key: "ghostr" },
+              e("label", { key: "ghostl", style: { display: "flex", alignItems: "center", gap: "6px", fontSize: "13px" } },
+                e("input", {
+                  type: "checkbox",
+                  checked: ghost.enabled !== false,
+                  onChange: function (ev) {
+                    setGhostDraft({ enabled: ev.target.checked, synthetic: ghost.synthetic });
+                  },
+                }),
+                e("span", null, "剥离占位文案")),
+              e("label", { key: "ghostsyn", style: { display: "flex", alignItems: "center", gap: "6px", fontSize: "13px", marginLeft: "14px" } },
+                e("input", {
+                  type: "checkbox",
+                  checked: ghost.synthetic !== false,
+                  disabled: ghost.enabled === false,
+                  onChange: function (ev) {
+                    setGhostDraft({ enabled: ghost.enabled !== false, synthetic: ev.target.checked });
+                  },
+                }),
+                e("span", null, "剥离后整步无内容时合成 EMPTY_RESPONSE 重试")),
+              e("span", { style: S.settingsNote, key: "n" }, "需要规则表里有 EMPTY_RESPONSE 规则才会自动重试")),
+            e("div", { style: S.settingsHelp, key: "h" },
+              "部分网关（如 crowllm 的逆向网页链路）在模型空转时把网页端的占位话术「The model returned an empty response. Please retry.」当正文回，它会作为一条成功的模型消息存进对话。开启后插件在流层把这句话整块剥掉；如果剥完这一步什么内容都没剩下（无工具调用、无正文、无思考），就把这次请求判成 EMPTY_RESPONSE 失败，交给规则表里的 EMPTY_RESPONSE 规则自动休眠重发。判定是逐字精确匹配，模型自己复述这类句子不会被剥。取消「合成」= 只剥文本不重试；取消「剥离」= 完全恢复原样。")));
           if (snap.notice !== "") children.push(e("div", { style: snap.notice.indexOf("失败") >= 0 ? S.err : S.ok, key: "n" }, snap.notice));
           if (snap.error !== "") children.push(e("div", { style: S.err, key: "e" }, "宿主接口异常：" + snap.error + "（若插件刚重启稍候自动恢复）"));
           children.push(e("div", { style: S.hint, key: "h" }, "规则码四种形态：① HTTP 状态码（429、500…：匹配 status、code 与 message 中独立数字）；② 机器码（RATE_LIMIT、QUOTA、SERVER…）；③ 字段=值（如 code=insufficient_quota、type=rate_limit_exceeded：匹配 provider 返回 JSON 字段，含被压平进 message 的响应体）；④ msg~子串（如 msg~finish_reason: error：忽略大小写地子串匹配失败 message，用于 provider 用 finish_reason 终止请求时报的 Provider finish_reason: error，此时既无 status 也只有通用 code PI_AI_ERROR）。多条规则按顺序取第一条命中。次数上限 0~1000。表里就是全部生效规则：默认规则也写在表里、可直接改或删（删掉再保存就不会再被补回来），「恢复默认规则」把列表整份换回补丁行的 config.rules。"));          children.push(e("div", { style: Object.assign({}, S.title, { marginTop: "14px", fontSize: "13px" }), key: "eh" }, "最近活动"));

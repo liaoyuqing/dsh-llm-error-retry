@@ -14,6 +14,11 @@
           enabled: true
           maxNotices: 1         # 每条链最多注入几条（1–10）
           # text 可省略，默认文案见 host.mjs 的 DEFAULT_REASONING_LOOP
+        # 空响应幽灵文案剥离：上游把「模型空转」占位文案当正文回时剥掉；剥离后整步
+        # 无内容则合成 EMPTY_RESPONSE 失败交给上面的规则重试。
+        emptyResponseGhost:
+          enabled: true
+          synthetic: true       # false = 只剥文本，不合成错误（有内容就照常走）
         # 模型不支持多模态时：先省略图片再注入提示，同一步重发，本轮不以失败收尾。
         notMultimodal:
           enabled: true
@@ -60,5 +65,8 @@
             delayMs: 5000
             maxRetries: 5
           - code: 'TIMEOUT'             # 首字超时产出的合成失败码：卡死请求自动重来
+            delayMs: 5000
+            maxRetries: 5
+          - code: 'EMPTY_RESPONSE'      # 空响应幽灵文案剥离后合成的失败码：占位话术流自动重来
             delayMs: 5000
             maxRetries: 5

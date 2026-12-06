@@ -2,6 +2,18 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)；宿主半从 0.18.0 起只有**一个文件** `host.mjs`（此前各版本按 `host.vN.mjs` 发布，`vN` 是 DSH config-only HMR 不重载同路径模块的缓存失效手段，已在 0.18.0 取消——见该版本条目）。
 
+## 0.23.0 — 2026-12-06
+
+- **新增：空响应幽灵文案剥离**（`emptyResponseGhost`）。上游网关（crowllm / 逆向 DeepSeek 网页链路实测，2026-12-04）偶尔把「模型空转」占位文案当正文回：正常 `finish_reason` + usage 收尾之后，追加一条 `content='The model returned an empty response. Please retry.'`（有时不带尾句）的 delta。
+  - 为什么规则引擎够不着它：这句话是**成功响应的正文**到达的——`stopReason` 非 error，`agent/request-error` 瀑布不触发；pi-ai 内置重试只对 `stopReason === 'error'` 生效；pi-ai 自己的 `EMPTY_RESPONSE` 判定（`mapStopReason`）只认「stop 且无内容块」，有这句占位文本就判不上。于是它被原样存进对话，占位话术还可能被模型学进上下文。
+  - 处置在 `llm/stream` 层（挂载在首字超时之后、包在外层）：文本块**整块缓冲到 block-end 按全文逐字判定**（trim + 小写精确匹配已知话术清单）——幽灵可能分多个增量到达（实测三段式），单段匹配抓不到；也可能幽灵增量后同块又跟正文，整块缓冲才能既剥干净又不误伤。命中即整块丢弃（含 block-start，不留空块残骸）。
+  - 剥离后整步无任何内容（无工具调用、无保留正文、无思考）且 finish 为 stop/tool-calls 时，合成 `EMPTY_RESPONSE` 错误 finish 走宿主失败路径 → `agent/request-error` → 规则引擎。默认规则表新增 `EMPTY_RESPONSE`（5s × 5 次）：自动休眠重发。
+  - 保留了工具调用时只剥幽灵文本、不合成错误——工具循环照常回喂，不额外消耗重试预算。合成错误时同步丢弃 `replayState`（replay 校验按块数比对，剥离后旧 envelope 已失配；错误 finish 本就不会被重放）。
+  - 误伤防护：逐字精确匹配，模型自己复述「The model returned an empty response yesterday, …」这类句子不会被剥。`enabled: false` 退回原样透传；`synthetic: false` 只剥文本、不合成错误。
+  - 事件：`ghost-text-stripped`（剥了文本、保留内容）/ `ghost-empty-stripped`（剥完整步空、已合成错误），进 `status.json` 的 lastEvents。
+- **内置默认规则 +1**：`EMPTY_RESPONSE` 5s × 5。已升级到 `configVersion: 2` 的部署不会自动补——想要这条请在设置页加一行，或点「恢复默认规则」。
+- 宿主半：`host.mjs`。浏览器半：`client.js`。
+
 ## 0.22.0 — 2026-11-29
 
 - **新增：思考陷入病态重复时可配置一段回复内容**（`reasoningLoop`）。上游的思考循环守卫（`dsh-providers-hub` 的 sse loop guard）判定模型在打转时会用机器码 `REASONING_LOOP` 中止本轮，报文是「模型X陷入病态重复，已中止本轮（**不是**输出 token 上限）」。此前这类失败只能靠 `msg~病态重复` 规则碰运气重试，重发的是同一段思考，往往再打转一遍。
