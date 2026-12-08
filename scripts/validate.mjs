@@ -44,9 +44,10 @@ const host = readFileSync(join(root, pkg.main), 'utf8')
 check(host.includes("export const name = 'llm-error-retry'"), 'host: plugin name export mismatch')
 check(host.includes('prepend: true'), 'host: listener must stay prepended (priority over builtin llm-retry)')
 check(host.includes('const MAX_RETRIES_LIMIT = 1000'), 'host: max retries limit must be 1000')
-// The Retry-After ceiling must be a configurable cap: an uncapped provider hint
-// (`Retry-After: 3600`) would silently override the user's own rule delay.
+// The Retry-After ceiling stays configurable: > 0 caps the provider hint, while 0
+// deliberately means "uncapped" (obey Retry-After fully). Keep the > 0 branch.
 check(host.includes('honorRetryAfterMaxMs'), 'host: Retry-After ceiling must stay configurable')
+check(host.includes('honorRetryAfterMaxMs > 0'), 'host: honorRetryAfterMaxMs 0 must mean uncapped')
 // The max-tokens continuation rides the turn-stopping hook, because max-tokens is
 // sticky on the turn and never reaches the request-error waterfall.
 check(host.includes("'agent/turn-stopping'"), 'host: continuation must hook agent/turn-stopping')

@@ -19,7 +19,7 @@
           enabled: true
           offloadImages: true   # 先把请求里的图片换成占位说明；false = 只注入提示、交给路由换模型
           maxNotices: 3         # 每轮最多注入几条（1–10）
-        # 服务端 Retry-After 最多被采信多久（毫秒）：0 = 完全忽略提示、只按规则节奏。
+        # 服务端 Retry-After 最多被采信多久（毫秒）：0 = 不设上限（完全按服务端返回等待）。
         honorRetryAfterMaxMs: 10000
         # 首字超时：请求发出后多久还没有第一个字（正文/思考/工具调用任一）就中断本次请求，
         # 并按 TIMEOUT 失败上报——下面那条 TIMEOUT 规则会让它自动重试。范围 1000–3600000 毫秒。

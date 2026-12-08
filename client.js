@@ -95,7 +95,7 @@ window.__ModuleLoader__.load({
       }
       /** Retry-After 采信上限的即时说明。 */
       function honorNote(ms) {
-        if (ms === 0) return "忽略服务端提示，只按规则节奏";
+        if (ms === 0) return "不设上限：完全按服务端 Retry-After 返回的秒数等待";
         if (ms <= 10000) return "基本按规则节奏（提示最多让它多等 " + Math.round(ms / 1000) + "s）";
         if (ms <= 120000) return "适度的服务端礼貌等待";
         return "较顺从服务端（最长要等 " + Math.round(ms / 1000) + "s）";
@@ -231,7 +231,7 @@ window.__ModuleLoader__.load({
           children.push(e("div", { style: S.sub, key: "s" }, "命中错误码/条件 → 休眠 → 重新请求。每条规则（数字 429、机器码 QUOTA、字段=值 code=insufficient_quota、msg~子串 msg~finish_reason: error 四形态）独立配置休眠与次数；按顺序取第一条命中；优先于内置快速重试。"));
           children.push(e("div", { style: S.meta, key: "m" }, snap.loading ? "加载中…" : (
             "当前生效：" + (snap.rules.length ? snap.rules.map(function (r) { return r.code + " → " + Math.round(r.delayMs / 1000) + "s ×" + r.maxRetries; }).join("；") : "无规则（全部交给内置策略）")
-            + " ｜ Retry-After 上限 " + (snap.honorRetryAfterMaxMs === 0 ? "已忽略" : Math.round(snap.honorRetryAfterMaxMs / 1000) + "s")
+            + " ｜ Retry-After 上限 " + (snap.honorRetryAfterMaxMs === 0 ? "不设上限" : Math.round(snap.honorRetryAfterMaxMs / 1000) + "s")
             + " ｜ 首字超时 " + (first.enabled === false ? "已关闭" : Math.round(first.timeoutMs / 1000) + "s")
             + " ｜ 多模态 " + (nm.enabled === false ? "已关闭" : (nm.offloadImages === false ? "仅提示 " : "省略图片+提示 ") + nm.maxNotices + " 条/轮")
             + " ｜ 病态重复 " + (loop.enabled === false ? "仅按规则重试" : "先提示再重试 " + loop.maxNotices + " 条/轮")
@@ -277,7 +277,7 @@ window.__ModuleLoader__.load({
               e("span", { style: S.unit, key: "u" }, "秒"),
               e("span", { style: S.settingsNote, key: "n" }, honorNote(honorMs))),
             e("div", { style: S.settingsHelp, key: "h" },
-              "上游对 429 常回 Retry-After: 3600（一小时）。它只会把等待调大、不会缩短你规则里的休眠；超过此上限就按规则自己的节奏走。填 0 = 完全忽略服务端提示。范围 0–3600 秒。")));
+              "上游对 429 常回 Retry-After: 3600（一小时）。它只会把等待调大、不会缩短你规则里的休眠；超过此上限的部分不采信。填 0 = 不设上限，完全按服务端返回的秒数等待。范围 0–3600 秒。")));
           children.push(e("div", { style: S.settings, key: "ft" },
             e("div", { style: S.settingsTitle, key: "ftt" }, "首字超时"),
             e("div", { style: S.settingsRow, key: "ftr" },

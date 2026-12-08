@@ -473,6 +473,74 @@ await test('别的失败不触发病态重复的注入', async () => {
   }
 })
 
+await test('honorRetryAfterMaxMs=0 不设上限：按服务端 Retry-After 全额等待', async () => {
+  const live = bootLive(JSON.stringify({
+    configVersion: 2,
+    rules: [{ code: '429', delayMs: 100, maxRetries: 5 }],
+    honorRetryAfterMaxMs: 0,
+  }))
+  try {
+    const { agent } = makeAgent()
+    const { action } = await driveRequestError(live, agent, {
+      turn: 1, step: 1, provider: 'p1',
+      failure: { code: 'RATE_LIMIT', status: 429, message: 'rate limit exceeded', providerRetryAfterMs: 300 },
+    })
+    assert.deepEqual(action, { kind: 'retry' })
+    const status = JSON.parse(readFileSync(join(live.dir, 'status.json'), 'utf8'))
+    const sleeping = status.lastEvents.find((e) => e.type === 'sleeping')
+    assert.equal(sleeping.delayMs, 300, '0 = 不设上限，必须按服务端返回的 300ms 等待')
+    assert.equal(sleeping.providerRetryAfterMs, 300)
+    assert.equal(sleeping.cappedBy, undefined, '不设上限时不该记录截断值')
+  } finally {
+    live.close()
+  }
+})
+
+await test('honorRetryAfterMaxMs>0 时仍把服务端提示截到上限', async () => {
+  const live = bootLive(JSON.stringify({
+    configVersion: 2,
+    rules: [{ code: '429', delayMs: 100, maxRetries: 5 }],
+    honorRetryAfterMaxMs: 200,
+  }))
+  try {
+    const { agent } = makeAgent()
+    const { action } = await driveRequestError(live, agent, {
+      turn: 1, step: 1, provider: 'p1',
+      failure: { code: 'RATE_LIMIT', status: 429, message: 'rate limit exceeded', providerRetryAfterMs: 600 },
+    })
+    assert.deepEqual(action, { kind: 'retry' })
+    const status = JSON.parse(readFileSync(join(live.dir, 'status.json'), 'utf8'))
+    const sleeping = status.lastEvents.find((e) => e.type === 'sleeping')
+    assert.equal(sleeping.delayMs, 200, '>0 仍是上限：600ms 截到 200ms')
+    assert.equal(sleeping.providerRetryAfterMs, 600)
+    assert.equal(sleeping.cappedBy, 200)
+  } finally {
+    live.close()
+  }
+})
+
+await test('服务端提示比规则短时不缩短等待（上限语义只调大不调小）', async () => {
+  const live = bootLive(JSON.stringify({
+    configVersion: 2,
+    rules: [{ code: '429', delayMs: 300, maxRetries: 5 }],
+    honorRetryAfterMaxMs: 0,
+  }))
+  try {
+    const { agent } = makeAgent()
+    const { action } = await driveRequestError(live, agent, {
+      turn: 1, step: 1, provider: 'p1',
+      failure: { code: 'RATE_LIMIT', status: 429, message: 'rate limit exceeded', providerRetryAfterMs: 100 },
+    })
+    assert.deepEqual(action, { kind: 'retry' })
+    const status = JSON.parse(readFileSync(join(live.dir, 'status.json'), 'utf8'))
+    const sleeping = status.lastEvents.find((e) => e.type === 'sleeping')
+    assert.equal(sleeping.delayMs, 300, '服务端只要求等 100ms 时仍按规则 300ms 走')
+    assert.equal(sleeping.providerRetryAfterMs, undefined)
+  } finally {
+    live.close()
+  }
+})
+
 await test('GET/POST 带 reasoningLoop，保存后写进 rules.json 并在重启后生效', async () => {
   const live = bootLive(undefined, { reasoningLoop: { enabled: true, maxNotices: 1, text: '部署默认。' } })
   let saved

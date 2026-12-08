@@ -68,7 +68,7 @@ web profile 默认 `patchReload: live`，保存即热挂载；刷新 GUI 页面�
 
 - 监听 `agent/request-error` waterfall，`prepend: true` 置于**最外层**：命中即接管，优先于内置 llm-retry 的快速指数退避；预算耗尽直接上报（不再回退到内置策略）；未命中的失败原样放行。
 - 计数按「同一 Agent + 同一请求序列（provider/turn/step）」，新一轮请求自动重置；Agent 销毁即清理。
-- 服务端返回 `Retry-After` 且比配置更长时按 `Retry-After` 推迟，但**最多只多等 `honorRetryAfterMaxMs`**（默认 10s，在设置分区可改，0 = 完全忽略提示）。上游常回 `Retry-After: 3600`（一小时），无上限地照做会让会话整小时不动，还把你规则里写的休眠时长悄悄改掉。
+- 服务端返回 `Retry-After` 且比配置更长时按 `Retry-After` 推迟：`honorRetryAfterMaxMs` > 0 时**最多只多等这么多**（默认 10s，在设置分区可改），超出上限的部分不采信；填 `0` = **不设上限**，完全按服务端返回的秒数等待。上游对 429 常回 `Retry-After: 3600`（一小时），无上限地照做会让会话整小时不动——要不要跟服务端由你的上游行为决定。
 - 休眠可被用户中断/停止即时唤醒，会话卡片显示为已取消。
 
 ## 输出截断自动续写

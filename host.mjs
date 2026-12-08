@@ -13,6 +13,9 @@
  * notMultimodal.maxNotices 3；代码兜底默认与包内 cordis.patch.yml 同步，新装即按这套规则
  * 工作，不用再手工改补丁行或界面。
  *
+ * 0.23.0：`honorRetryAfterMaxMs` 的 0 语义改为「不设上限」。此前 0 = 完全忽略服务端
+ * 提示、只按规则的 delayMs 等待；现在 0 = 不截断，完全按上游 Retry-After 返回的秒数
+ * 推迟（>0 仍是上限，照旧截断）。设置分区、备用页与补丁行注释同步改口径。
  * 0.21.0：**内置默认规则回到列表里**。0.20.x 读到规则文件就整体替换生效集，
  * 于是老部署的 rules.json（只有用户当时存的那几条）把 0.20.0 新写的 8 条默认挡在外面——
  * 它们既不在界面上，也删不掉，看起来像「默认配置丢了」。现在规则文件带 `configVersion`：
@@ -45,7 +48,8 @@
  * 相比 v13：服务端 Retry-After 改为**有上限地**采信（honorRetryAfterMaxMs，默认 60s）。
  * 上游对 429 常回 `Retry-After: 3600`（一小时），照做会让会话整小时不动，用户规则里
  * 自己写的休眠时长也被悄悄改写。现在提示只能把等待**调大**、且不超过该上限；超出时
- * 按规则自己的 delayMs 重试，并在事件里记录原始要求与截断原因。上限 0 = 完全忽略提示。
+ * 按规则自己的 delayMs 重试，并在事件里记录原始要求与截断原因。上限 0 = 不设上限
+ * （完全按服务端返回等待）。
  *
  * 相比 v12：Retry-After 采信上限从补丁行 YAML 挪进 GUI 设置分区（独立输入框，秒级），
  * 保存写入 rules.json 的 honorRetryAfterMaxMs，与规则一起立即生效；文件值优先于补丁行，
@@ -162,6 +166,7 @@ const UI_PATH = '/llm-error-retry'
  * 服务端 Retry-After 高于规则 delayMs 时，最多允许推迟多久再试。
  * 默认 10s：上游常回 `Retry-After: 3600`（一小时），照做会让会话整小时不动，
  * 而用户设规则时的意图是「自己定节奏」。调大（最大 1h）表示更顺从服务端。
+ * 0 = 不设上限：完全按服务端返回的秒数等待，不再截断。
  */
 const DEFAULT_HONOR_RETRY_AFTER_MAX_MS = 10_000
 /**
@@ -369,7 +374,7 @@ function createContinuationMessage(text) {
 /**
  * Validate the `honorRetryAfterMaxMs` deployment setting.
  * @param {unknown} input - raw value from the patch row.
- * @returns {number} the accepted cap in milliseconds.
+ * @returns {number} the accepted cap in milliseconds; 0 means uncapped.
  * @throws {Error} when the value is not a finite number in range.
  */
 export function validateHonorRetryAfter(input) {
@@ -679,7 +684,7 @@ function renderPage(defaults, loopDefaults = DEFAULT_REASONING_LOOP) {
       <span class="unit">秒</span>
       <span id="honor-note" class="settings-note"></span>
     </div>
-    <div class="settings-help">上游对 429 常回 <code>Retry-After: 3600</code>（一小时）。它只会把等待<b>调大</b>、不会缩短你规则里的休眠；超过此上限就按规则自己的节奏走。填 <code>0</code> = 完全忽略服务端提示。范围 0–3600 秒。</div>
+    <div class="settings-help">上游对 429 常回 <code>Retry-After: 3600</code>（一小时）。它只会把等待<b>调大</b>、不会缩短你规则里的休眠；超过此上限的部分不采信。填 <code>0</code> = 不设上限，完全按服务端返回的秒数等待。范围 0–3600 秒。</div>
   </div>
   <div class="settings">
     <div class="settings-title">首字超时（模型多久不出第一个字就中断）</div>
@@ -715,7 +720,7 @@ function renderPage(defaults, loopDefaults = DEFAULT_REASONING_LOOP) {
     </div>
     <div class="settings-help">上游的思考循环守卫判出「模型陷入病态重复」时会以机器码 <code>REASONING_LOOP</code> 中止本轮。开启后不把这次失败直接抛给用户：先把上面这段内容作为一条<b>模型可见</b>的消息追加进会话（说明上一轮在打转、要换一种思路），再按规则表决定是否同一步重发；本轮注入到上限后不再重试，交给模型路由换模型续跑。规则表里的 <code>msg~病态重复</code> / <code>REASONING_LOOP</code> 决定重试次数与休眠。范围 1–10 条，取消勾选 = 只按规则表重试、不追加任何内容。</div>
   </div>
-  <div class="hint">规则码四种形态：① HTTP 状态码数字（429、500…：匹配 HTTP status、失败 code 和 message 中的独立数字）；② 机器码（RATE_LIMIT、QUOTA、SERVER、TRANSPORT、TIMEOUT、EMPTY_RESPONSE…，忽略大小写）；③ <b>字段=值</b>（如 <code>code=insufficient_quota</code>、<code>type=rate_limit_exceeded</code>：匹配 provider 返回 JSON 的字段，含被压平进 message 的响应体）；④ <b>msg~子串</b>（如 <code>msg~finish_reason: error</code>：忽略大小写地子串匹配失败 message，用于没有 status、只有一句文本的失败，例如 provider 用 finish_reason 终止请求时的 <code>Provider finish_reason: error</code>）。多条规则按顺序取第一条命中。delayMs 范围 100~3600000 毫秒；次数 0~1000（0 = 命中即上报）。服务端 Retry-After 更长时按提示推迟，但会被下方「服务端 Retry-After 采信上限」截断——上游的 <code>Retry-After: 3600</code> 不会让你等满一小时。休眠/重试过程显示在会话框重试卡片中。表里就是全部生效规则：默认规则也写在表里、可直接改或删（删掉再保存就不会再被补回来），「恢复默认规则」把列表整份换回补丁行的 config.rules。</div>
+  <div class="hint">规则码四种形态：① HTTP 状态码数字（429、500…：匹配 HTTP status、失败 code 和 message 中的独立数字）；② 机器码（RATE_LIMIT、QUOTA、SERVER、TRANSPORT、TIMEOUT、EMPTY_RESPONSE…，忽略大小写）；③ <b>字段=值</b>（如 <code>code=insufficient_quota</code>、<code>type=rate_limit_exceeded</code>：匹配 provider 返回 JSON 的字段，含被压平进 message 的响应体）；④ <b>msg~子串</b>（如 <code>msg~finish_reason: error</code>：忽略大小写地子串匹配失败 message，用于没有 status、只有一句文本的失败，例如 provider 用 finish_reason 终止请求时的 <code>Provider finish_reason: error</code>）。多条规则按顺序取第一条命中。delayMs 范围 100~3600000 毫秒；次数 0~1000（0 = 命中即上报）。服务端 Retry-After 更长时按提示推迟，但会被下方「服务端 Retry-After 采信上限」截断（填 <code>0</code> = 不设上限，完全按服务端返回等待）。休眠/重试过程显示在会话框重试卡片中。表里就是全部生效规则：默认规则也写在表里、可直接改或删（删掉再保存就不会再被补回来），「恢复默认规则」把列表整份换回补丁行的 config.rules。</div>
   <div class="sub" style="margin-top:18px"><b>最近活动</b></div>
   <ul id="events"><li>加载中…</li></ul>
 <script>
@@ -737,7 +742,7 @@ function renderPage(defaults, loopDefaults = DEFAULT_REASONING_LOOP) {
   function setNotice(text, cls) { var n = $('notice'); n.textContent = text; n.className = 'notice' + (cls ? ' ' + cls : ''); }
   function markDirty() { dirty = true; }
   function honorNote(ms) {
-    if (ms === 0) return '忽略服务端提示，只按规则节奏';
+    if (ms === 0) return '不设上限：完全按服务端 Retry-After 等待';
     if (ms <= 10000) return '基本按规则节奏（提示最多让它多等 ' + (ms / 1000) + 's）';
     if (ms <= 120000) return '适度的服务端礼貌等待';
     return '较顺从服务端（最长要等 ' + (ms / 1000) + 's）';
@@ -838,7 +843,7 @@ function renderPage(defaults, loopDefaults = DEFAULT_REASONING_LOOP) {
   }
   function applyState(state) {
     $('meta').textContent = '当前生效：' + state.rules.map(function (r) { return r.code + ' → ' + Math.round(r.delayMs / 1000) + 's ×' + r.maxRetries; }).join('；') + (state.rules.length ? '' : '（无规则）')
-      + ' ｜ Retry-After 上限 ' + (Number(state.honorRetryAfterMaxMs) === 0 ? '已忽略' : Math.round(Number(state.honorRetryAfterMaxMs) / 1000) + 's')
+      + ' ｜ Retry-After 上限 ' + (Number(state.honorRetryAfterMaxMs) === 0 ? '不设上限' : Math.round(Number(state.honorRetryAfterMaxMs) / 1000) + 's')
       + ' ｜ 首字超时 ' + (state.firstTokenTimeout && state.firstTokenTimeout.enabled === false
           ? '已关闭'
           : Math.round(Number(state.firstTokenTimeout && state.firstTokenTimeout.timeoutMs) || 0) / 1000 + 's')
@@ -1299,22 +1304,29 @@ export function apply(ctx, config = {}) {
 
     let delayMs = rule.delayMs
     let honorCapped = false
-    // 服务端 Retry-After 更长时按提示推迟，但不超过 honorRetryAfterMaxMs：
-    // 上游回 `Retry-After: 3600` 会与规则里用户自定的 10s 差两个数量级。
-    // 提示只能把等待**调大**：上限 0 表示完全拒绝提示、保留规则自己的 delayMs。
+    let honorUncapped = false
+    // 服务端 Retry-After 更长时按提示推迟：
+    //   honorRetryAfterMaxMs > 0：最多推迟到该上限——上游回 `Retry-After: 3600`
+    //     会与规则里用户自定的 10s 差两个数量级，超出上限的部分不采信；
+    //   honorRetryAfterMaxMs = 0：不设上限，完全按服务端返回的秒数等待。
+    // 两种情况下提示都只能把等待**调大**，不会缩短规则自己的 delayMs。
     const hint = failure.providerRetryAfterMs
     if (typeof hint === 'number' && Number.isFinite(hint) && hint > delayMs) {
-      const obeyed = Math.min(hint, honorRetryAfterMaxMs)
-      honorCapped = obeyed < hint
+      const capped = honorRetryAfterMaxMs > 0
+      const obeyed = capped ? Math.min(hint, honorRetryAfterMaxMs) : hint
+      honorCapped = capped && obeyed < hint
+      honorUncapped = !capped
       if (obeyed > delayMs) delayMs = obeyed
     }
     const capNote = honorCapped
       ? (delayMs === rule.delayMs
           ? `；服务端要求 ${Math.round(hint / 1000)}s，超过 honorRetryAfterMaxMs，按规则 ${Math.round(delayMs / 1000)}s 重试`
           : `；服务端要求 ${Math.round(hint / 1000)}s，已按 honorRetryAfterMaxMs 截到 ${Math.round(delayMs / 1000)}s`)
-      : ''
+      : honorUncapped
+        ? `；服务端要求 ${Math.round(hint / 1000)}s，采信上限为 0（不设上限），按服务端返回等待`
+        : ''
     ctx.logger.info(`llm-error-retry: ${label} 命中规则 "${rule.code}"，休眠 ${Math.round(delayMs / 1000)}s 后重试（第 ${attempt}/${rule.maxRetries} 次${capNote}）`)
-    const entry = record({ type: 'sleeping', agent: shortId(agentId), provider, failure: label, rule: rule.code, retry: attempt, maxRetries: rule.maxRetries, delayMs, ...honorCapped ? { providerRetryAfterMs: hint, cappedBy: honorRetryAfterMaxMs } : {} })
+    const entry = record({ type: 'sleeping', agent: shortId(agentId), provider, failure: label, rule: rule.code, retry: attempt, maxRetries: rule.maxRetries, delayMs, ...(honorCapped || honorUncapped ? { providerRetryAfterMs: hint } : {}), ...(honorCapped ? { cappedBy: honorRetryAfterMaxMs } : {}) })
 
     // 会话框原生重试卡片：调度事件在等待前落盘，醒来后补 started。
     // 同一条链复用既有 retryId：读侧要求一个策略链只对应一个 id。
