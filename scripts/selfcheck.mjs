@@ -41,14 +41,17 @@ function makeCtx() {
   const routes = []
   /** 事件名 -> 监听器：`agent/request-error` 的用例要自己驱动瀑布。 */
   const listeners = new Map()
+  /** 事件名 -> ctx.on 的注册选项：确认走 prepend、两个失败入口一起注册。 */
+  const listenerOptions = new Map()
   const ctx = {
     logger: {
       info: (msg) => { logs.push(['info', String(msg)]) },
       warn: (msg) => { logs.push(['warn', String(msg)]) },
       error: (msg) => { logs.push(['error', String(msg)]) },
     },
-    on: (event, handler) => { listeners.set(event, handler); return () => listeners.delete(event) },
-    effect: (fn) => { if (typeof fn === 'function') disposers.push(fn); return () => {} },
+    on: (event, handler, options) => { listeners.set(event, handler); if (options !== undefined) listenerOptions.set(event, options); return () => { listeners.delete(event); listenerOptions.delete(event) } },
+    // Cordis 的 effect 会立刻执行回调，返回的清理函数才在卸载时调用。
+    effect: (fn) => { if (typeof fn === 'function') { const cleanup = fn(); if (typeof cleanup === 'function') disposers.push(cleanup) } return () => {} },
     inject: (deps, cb) => {
       // apply() 用 ctx.inject(['webServer'], scope => …) 挂 UI；桩里立刻回调，
       // webServer.register 只把 handler 记下来，不真起端口。
@@ -57,7 +60,7 @@ function makeCtx() {
           webServer: {
             register: ({ path, handler }) => { routes.push({ path, handler }); return () => {} },
           },
-          effect: (fn) => { if (typeof fn === 'function') disposers.push(fn); return () => {} },
+          effect: (fn) => { if (typeof fn === 'function') { const cleanup = fn(); if (typeof cleanup === 'function') disposers.push(cleanup) } return () => {} },
         })
       }
       return () => {}
@@ -70,6 +73,7 @@ function makeCtx() {
     logs,
     routes,
     listeners,
+    listenerOptions,
     dispose: () => { for (const d of disposers) { try { d() } catch { /* 桩的清理失败与被测行为无关 */ } } },
   }
   return ctx
@@ -353,6 +357,22 @@ async function driveRequestError(live, agent, payload) {
   return { action, nextCalls }
 }
 
+/**
+ * 驱动一次新宿主（DSH >= 0.4.0-alpha.1）的 agent/request-finish 瀑布。
+ * @param {object} live - bootLive() 的返回值，从中取监听器。
+ * @param {object} agent - 假 agent。
+ * @param {object} payload - 事件载荷（turn / step / config / reason）。
+ * @returns {Promise<{ action: unknown, nextCalls: number }>} 监听器返回值与 next() 被调用的次数。
+ */
+async function driveRequestFinish(live, agent, payload) {
+  const handler = live.ctx.listeners.get('agent/request-finish')
+  assert.equal(typeof handler, 'function', 'apply() 应当注册 agent/request-finish')
+  let nextCalls = 0
+  const next = () => { nextCalls += 1; return Promise.resolve('downstream') }
+  const action = await handler({ agent, signal: undefined, ...payload }, next)
+  return { action, nextCalls }
+}
+
 /** 「思考陷入病态重复」的一次典型失败：code 与报文两路都命中。 */
 const LOOP_FAILURE = { code: 'REASONING_LOOP', message: '模型X陷入病态重复，已中止本轮（**不是**输出 token 上限）。' }
 
@@ -584,6 +604,97 @@ await test('备用页把默认回复内容内联进脚本，且不会被 </scrip
     const injected = /var DEFAULT_LOOP_TEXT = "(.*?)";/s.exec(out.raw)
     assert.notEqual(injected, null, '默认回复内容必须内联，页面脚本才能初始化和「恢复默认」')
     assert.equal(JSON.parse('"' + injected[1] + '"'), tricky, '转义后解析回来必须还是原文')
+  } finally {
+    live.close()
+  }
+})
+
+await test('同时保留旧宿主入口并注册新宿主 agent/request-finish（都 prepend，卸载都释放）', () => {
+  const live = bootLive(undefined, { rules: [] })
+  try {
+    assert.equal(typeof live.ctx.listeners.get('agent/request-error'), 'function', '旧宿主 agent/request-error 不能丢')
+    assert.equal(typeof live.ctx.listeners.get('agent/request-finish'), 'function', '新宿主 agent/request-finish 必须注册')
+    assert.equal(live.ctx.listenerOptions.get('agent/request-error')?.prepend, true, '旧入口应 prepend 到最外层')
+    assert.equal(live.ctx.listenerOptions.get('agent/request-finish')?.prepend, true, '新入口应 prepend 到最外层')
+  } finally {
+    live.close()
+  }
+  assert.equal(live.ctx.listeners.size, 0, 'dispose 后两个入口的监听都该移除')
+})
+
+await test('新宿主成功的结束原因（stop/tool-calls/max-tokens）原样放行，不重试也不写会话', async () => {
+  for (const kind of ['stop', 'tool-calls', 'max-tokens']) {
+    const live = bootLive(undefined, { rules: [{ code: '429', delayMs: 100, maxRetries: 5 }, { code: 'msg~任何', delayMs: 100, maxRetries: 5 }] })
+    try {
+      const { agent, appended } = makeAgent()
+      const out = await driveRequestFinish(live, agent, {
+        turn: 1, step: 1, config: { provider: 'p1' },
+        reason: { kind, message: '不是失败' },
+      })
+      assert.equal(out.action, 'downstream', kind + ' 必须原样交给下游')
+      assert.equal(out.nextCalls, 1, kind + ' 必须正好调用一次 next()')
+      assert.equal(appended.length, 0, kind + ' 不是失败，不能写 llm/retry 事件')
+    } finally {
+      live.close()
+    }
+  }
+})
+
+await test('新宿主 error/aborted 的失败从 config.provider 与 reason.failure 取值并按规则重试', async () => {
+  for (const kind of ['error', 'aborted']) {
+    const live = bootLive(undefined, { rules: [{ code: '429', delayMs: 100, maxRetries: 5 }] })
+    try {
+      const { agent, appended } = makeAgent()
+      const out = await driveRequestFinish(live, agent, {
+        turn: 1, step: 2, provider: 'NOT-THIS-ONE', config: { provider: 'provider-from-config' },
+        reason: { kind, message: '请求失败', failure: { code: 'RATE_LIMIT', status: 429, message: 'rate limit exceeded' } },
+      })
+      assert.deepEqual(out.action, { kind: 'retry' }, kind + ' 命中规则应当返回 retry')
+      assert.equal(out.nextCalls, 0, '命中重试时不能放行')
+      const scheduled = appended.find((entry) => entry.type === 'llm/retry')
+      assert.notEqual(scheduled, undefined, kind + ' 应当写入 llm/retry 调度事件')
+      assert.equal(scheduled.payload.provider, 'provider-from-config', '模型提供方必须取 config.provider，不是事件顶层同名字段')
+      assert.equal(scheduled.payload.step, 2)
+      assert.equal(scheduled.payload.failure.status, 429, '失败体必须取 reason.failure')
+      assert.notEqual(appended.find((entry) => entry.type === 'llm/retry-started'), undefined, '等待结束后应配对写入 llm/retry-started')
+    } finally {
+      live.close()
+    }
+  }
+})
+
+await test('新宿主失败但规则不命中时放行一次 next()，不写会话事件', async () => {
+  const live = bootLive(undefined, { rules: [{ code: '429', delayMs: 100, maxRetries: 5 }] })
+  try {
+    const { agent, appended } = makeAgent()
+    const out = await driveRequestFinish(live, agent, {
+      turn: 1, step: 3, config: { provider: 'p1' },
+      reason: { kind: 'error', message: '模型 500', failure: { code: 'SERVER_ERROR', status: 500, message: 'boom' } },
+    })
+    assert.equal(out.action, 'downstream')
+    assert.equal(out.nextCalls, 1, '规则不命中必须继续下游失败路由')
+    assert.equal(appended.length, 0, '没有重试就不该写重试链事件')
+  } finally {
+    live.close()
+  }
+})
+
+await test('新宿主病态重复先注入提示再重试（前置处置共用同一个失败入口）', async () => {
+  const live = bootLive(undefined, {
+    rules: [{ code: 'msg~病态重复', delayMs: 100, maxRetries: 5 }],
+    reasoningLoop: { enabled: true, maxNotices: 2, text: '换一种思路，别重复刚才那段推理。' },
+  })
+  try {
+    const { agent } = makeAgent()
+    const out = await driveRequestFinish(live, agent, {
+      turn: 1, step: 1, config: { provider: 'p1' },
+      reason: { kind: 'error', message: '失败', failure: LOOP_FAILURE },
+    })
+    assert.deepEqual(out.action, { kind: 'retry' })
+    const notice = agent.notices()[0]
+    assert.notEqual(notice, undefined, '重试前必须先追加一条模型可见的提示')
+    assert.equal(notice.payload.content[0].text, '换一种思路，别重复刚才那段推理。')
+    assert.equal(notice.payload.source.kind, 'llm-error-retry-loop-notice')
   } finally {
     live.close()
   }

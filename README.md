@@ -66,7 +66,7 @@ web profile 默认 `patchReload: live`，保存即热挂载；刷新 GUI 页面�
 
 行为细节：
 
-- 监听 `agent/request-error` waterfall，`prepend: true` 置于**最外层**：命中即接管，优先于内置 llm-retry 的快速指数退避；预算耗尽直接上报（不再回退到内置策略）；未命中的失败原样放行。
+- 监听请求失败事件 waterfall（旧宿主 `agent/request-error`；DSH 0.4.0-alpha.1 起改为 `agent/request-finish`，只取 `reason.kind` 为 `error`/`aborted` 的分支。两个入口都注册，只有当前宿主对应的那个会触发），`prepend: true` 置于**最外层**：命中即接管，优先于内置 llm-retry 的快速指数退避；预算耗尽直接上报（不再回退到内置策略）；未命中的失败原样放行。新版 `agent/request-finish` 每次尝试结束都会派发，`stop`/`tool-calls`/`max-tokens` 等非失败结束原因原样 `next()` 放行。
 - 计数按「同一 Agent + 同一请求序列（provider/turn/step）」，新一轮请求自动重置；Agent 销毁即清理。
 - 服务端返回 `Retry-After` 且比配置更长时按 `Retry-After` 推迟：`honorRetryAfterMaxMs` > 0 时**最多只多等这么多**（默认 10s，在设置分区可改），超出上限的部分不采信；填 `0` = **不设上限**，完全按服务端返回的秒数等待。上游对 429 常回 `Retry-After: 3600`（一小时），无上限地照做会让会话整小时不动——要不要跟服务端由你的上游行为决定。
 - 休眠可被用户中断/停止即时唤醒，会话卡片显示为已取消。
@@ -75,7 +75,7 @@ web profile 默认 `patchReload: live`，保存即热挂载；刷新 GUI 页面�
 
 模型输出达到 token 上限被截断时，插件自动注入一条「继续」，让它接着把话说完：
 
-- **为什么不能靠规则码命中**：max-tokens 不是失败。pi-ai 把它映射成 `{ kind: 'max-tokens' }`，agent-loop 收到后结算为步骤结束原因，而 `agent/request-error` 瀑布只在 error/aborted 时触发——所以任何错误码规则都命中不了它。
+- **为什么不能靠规则码命中**：max-tokens 不是失败。pi-ai 把它映射成 `{ kind: 'max-tokens' }`，agent-loop 收到后结算为步骤结束原因，而请求失败事件（旧宿主 `agent/request-error`；新宿主 `agent/request-finish` 的 error/aborted 分支）只在失败时触发——所以任何错误码规则都命中不了它。
 - **为什么必须在轮次收尾处接力**：宿主把 max-tokens 记在**轮次**上且是粘性的（后续步骤正常完成也不能把它降级）。一旦粘住，宿主在每个后续步骤收尾时都会派发 `agent/turn-stopping`，并在没人投递新步骤时结束轮次——普通「工具调用后自动继续」正是在这里失效的。插件在这个钩子上补回宿主本该做的判断。
 - **两类接力分开计数**：「截断 → 续写 → 又截断」受 `maxContinues` 封顶、续写前休眠 `delayMs`；「工具结果待回喂」是宿主本来就会做的那一步，不计入 `maxContinues`、不休眠、无上限（真实 agentic 轮常有几十上百步工具调用，共用预算会在第 5 步后把工具结果永远卡在对话外面）。
 - **跨轮自动重启**：轮次仍以粘性的 max-tokens 收尾时（goal 驱动见该 reason 即 disarm，没人开新轮），只要本轮确有实质推进就等旧 driver 收敛后自动 `followup` 一条「继续」开新轮；连续重启上限 `restartTurns`，正常收尾即清零，无推进则停（防止模型只会复读「继续」时空转）。
@@ -173,7 +173,7 @@ reasoningLoop:
 
 ## 工作原理
 
-- **宿主半**（`host.mjs`）：DSH 每次模型请求失败会派发 `agent/request-error` waterfall（payload 携带 `failure{message,code,status?,providerRetryAfterMs?}`、`retryPolicy`、`signal`）。插件命中规则后等待 `delayMs`，返回 `{kind:'retry'}` 让 agent 循环重新发起同一请求；并写入 `llm/retry` / `llm/retry-started` 会话持久事件（与内置重试同一契约、同一 retryId 贯穿整条链，且链号与 retryId 一律从会话日志续，不存进程内存），聊天区原生卡片即时渲染。输出截断的自动续写走 `agent/assistant-stream`（记录每步 finish）+ `agent/turn-stopping`（在轮次收尾处补投一步）+ `session/event`（轮次收尾后跨轮重开）三个钩子；首字超时走 `llm/stream` waterfall（包一层异步生成器，到点产出合成的 TIMEOUT finish chunk）；「不支持多模态」在同一个 `agent/request-error` 钩子上抢先处理（先落 `image/offload` 决定把图片换成占位说明、再注入提示，然后同一步返回 retry）；「思考病态重复」也在同一个钩子上：先注入 `reasoningLoop.text`，再由规则表决定重试，注入满 `maxNotices` 条后放行给下游路由。
+- **宿主半**（`host.mjs`）：DSH 每次模型请求失败会派发请求失败事件 waterfall——旧宿主是 `agent/request-error`（payload 携带 `failure{message,code,status?,providerRetryAfterMs?}`、`retryPolicy`、`signal`），DSH 0.4.0-alpha.1 起改为 `agent/request-finish`（每次尝试结束都派发 `reason` / `config` / `signal` 等，插件只处理 `reason.kind` 为 `error` / `aborted` 的失败，取 `config.provider` 与 `reason.failure`）。插件命中规则后等待 `delayMs`，返回 `{kind:'retry'}` 让 agent 循环重新发起同一请求；并写入 `llm/retry` / `llm/retry-started` 会话持久事件（与内置重试同一契约、同一 retryId 贯穿整条链，且链号与 retryId 一律从会话日志续，不存进程内存），聊天区原生卡片即时渲染。输出截断的自动续写走 `agent/assistant-stream`（记录每步 finish）+ `agent/turn-stopping`（在轮次收尾处补投一步）+ `session/event`（轮次收尾后跨轮重开）三个钩子；首字超时走 `llm/stream` waterfall（包一层异步生成器，到点产出合成的 TIMEOUT finish chunk）；「不支持多模态」在同一个 `agent/request-error` 钩子上抢先处理（先落 `image/offload` 决定把图片换成占位说明、再注入提示，然后同一步返回 retry）；「思考病态重复」也在同一个钩子上：先注入 `reasoningLoop.text`，再由规则表决定重试，注入满 `maxNotices` 条后放行给下游路由。
 - **浏览器半**（`client.js`）：DSH 的双拼包机制——`package.json` 声明 `dsh.client.platform=web` + `exports["./client"]`，宿主 client-modules 扫描到后把 bundle 并入 GUI 启动图（`window.__ModuleLoader__.load` 注册协议，与官方打包产物一致），在浏览器端注册 `settings.section` 设置分区。数据面走宿主 `webServer` 路由 `/llm-error-retry/api/config`（同源 fetch）。
 
 ## 二次开发注意（DSH 平台怪癖清单）
@@ -182,7 +182,7 @@ reasoningLoop:
 - 宿主 HTTP 响应**绝不自带 `Content-Length`**（`statusCode + setHeader + res.end`）：web profile 的 gzip 中间件（阈值 1024B）与 `writeHead` 钉死的 CL 冲突，压缩后浏览器会丢弃整个响应体。
 - `webServer` 用 `ctx.inject(['webServer'], …)` 异步等待 + `register` 失败轮询重试：冷启动时 HOME 补丁层先于 webserver 挂载；bundle 层同样存在新旧 fiber 交叠的 duplicate-route 窗口。headless profile 无 webServer → 仅无界面，重试逻辑不受影响。
 - 用户配置绝不能写进包目录（pnpm store 升级即替换）→ 数据目录在 `~/.dsh/llm-error-retry/`。
-- 行为回归用「假 agent + 假 session」探针：`ctx.waterfall('agent/request-error', payload, next)` 触发真实监听链，`session.append` 用收集器承接，零污染真实会话。
+- 行为回归用「假 agent + 假 session」探针：旧宿主派发 `agent/request-error`、新宿主派发 `agent/request-finish`（`reason.kind` 为 `error`/`aborted`），payload 与 `next` 走真实监听链，`session.append` 用收集器承接，零污染真实会话。
 - **读侧会校验的时序状态绝不能存进程内存**（v16 教训）：`llm/retry` / `llm/retry-started` 的 `retry`、`retryId` 有跨事件不变量（同链 `retry` 严格 +1、`retryId` 恒定），而 `agent/disposed`、进程重建、规则保存都可能清掉内存计数——一旦清空就会写出第二条从 1 开始的链，宿主读侧直接拒绝**整个会话**（`llm/retry skips its policy attempt sequence`），日志只能逐事件修。这类字段一律从会话日志续（`session.ownEvents()` 扫同链最后一条），日志是唯一事实来源。
 
 ## 常见问题

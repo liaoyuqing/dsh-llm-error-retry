@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)；宿主半从 0.18.0 起只有**一个文件** `host.mjs`（此前各版本按 `host.vN.mjs` 发布，`vN` 是 DSH config-only HMR 不重载同路径模块的缓存失效手段，已在 0.18.0 取消——见该版本条目）。
 
+## 0.24.0 — 2026-12-23
+
+- **兼容 DSH 0.4.0-alpha.1 的请求失败事件改名**：宿主从 0.4.0-alpha.1 起移除了 `agent/request-error` waterfall，改为每次请求尝试结束都派发 `agent/request-finish`（`reason.kind` 为 `stop` / `tool-calls` / `max-tokens` / `error` / `aborted`）。
+  - 核心处置抽成 `handleRequestFailure(payload, next)`，两个入口共用：旧宿主仍监听 `agent/request-error`，新宿主监听 `agent/request-finish` 并只处理 `reason.kind` 为 `error` / `aborted` 的失败（`provider` 取 `config.provider`，失败体取 `reason.failure`，仍是同一个 `LlmFailure`）；其余结束原因原样 `next()` 放行，绝不在成功请求上返回 `retry`。
+  - 两个监听器都以 `{ prepend: true }` 注册、卸载时一起释放；同一宿主只会触发其中一个，不会重复重试。
+  - 「不支持多模态」「思考病态重复」两个前置处置仍挂在同一个入口上，新宿主同样生效。
+- 宿主半：`host.mjs`（浏览器半无需改动）。
+
 ## 0.23.0 — 2026-12-08
 
 - **服务端 `Retry-After` 采信上限的 0 改为「不设上限」**。此前 `honorRetryAfterMaxMs = 0` 表示完全忽略服务端提示、只按规则自己的 `delayMs` 等待；现在 0 表示**不截断**，完全按上游 `Retry-After` 返回的秒数等待（`> 0` 仍是上限，超出上限的部分不采信）。上游对 429 常回 `Retry-After: 3600`（一小时），旧语义会让重试比服务端要求的早得多。

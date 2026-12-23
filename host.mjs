@@ -37,8 +37,9 @@
  *     「第一次拉取」处起表；请求对象自身被 Object.freeze 且带 markAgentLoopRequest 的
  *     对象身份标记，改写 options.signal 既改不下去、也会弄丢标记。
  *   - 为什么产出**合成 finish chunk**而不是抛异常：从中间件里抛会直接穿出 agent-loop
- *     （llm/src/index.ts 明确「middleware 失败仍抛出」），不经过 request-error 瀑布；
- *     而 finish.kind === 'error' 会走宿主正常失败路径（agent.ts 派发 agent/request-error），
+ *     （llm/src/index.ts 明确「middleware 失败仍抛出」），不经过请求失败事件；
+ *     而 finish.kind === 'error' 会走宿主正常失败路径（旧宿主派发 agent/request-error，
+ *     DSH 0.4.0-alpha.1 起派发 agent/request-finish），
  *     本插件据此重试、UI 据此渲染失败行。
  *   - 已知限制：生成器停在 await 上时 return() 要排队等那个 await，所以「放弃消费」不等于
  *     立刻断开 HTTP 连接；上游会在自身 idle watchdog 或轮次信号 abort 时收尾。
@@ -80,10 +81,11 @@
  *
  * 相比 v8：新增「输出截断自动继续」——模型达到输出 token 上限被截断时，自动注入一条
  * 提示让模型接着输出，无需人工发送「继续」。
- *   - 为什么不走 agent/request-error：max-tokens 不是失败。pi-ai 把它映射成
+ *   - 为什么不走请求失败事件：max-tokens 不是失败。pi-ai 把它映射成
  *     { kind: 'max-tokens' }（llm-pi-ai/src/stream.ts），agent-loop 收到后把 step
- *     结算为 StepEndReason（agent.ts），而 request-error 瀑布只在 error/aborted 时触发，
- *     所以任何规则码都命中不了它。
+ *     结算为 StepEndReason（agent.ts），而请求失败事件（旧宿主 agent/request-error；
+ *     DSH 0.4.0-alpha.1 起的 agent/request-finish 也只取 error/aborted 分支）只在
+ *     失败时触发，所以任何规则码都命中不了它。
  *   - 为什么必须在 turn-stopping 接力：宿主的 turnEnds 对 max-tokens 是粘性的
  *     （agent.ts「once any step hits the ceiling, later steps that complete normally
  *     must not downgrade the turn outcome」）。一旦粘住，宿主在每个后续 step 收尾时都会
@@ -1265,8 +1267,11 @@ export function apply(ctx, config = {}) {
     return 'handed-over'
   }
 
-  // prepend：置于水流最外层，命中规则的失败先由本插件处理（否决内置快速重试）。
-  const disposeListener = ctx.on('agent/request-error', (payload, next) => {
+  // 请求失败处置核心（宿主版本无关）。
+  // 旧宿主（DSH < 0.4.0-alpha.1）由 agent/request-error 直接传入 provider/failure；
+  // 新宿主（DSH >= 0.4.0-alpha.1）改为 agent/request-finish（每次尝试结束都派发），
+  // 由下面的注册处过滤出 error/aborted 并把 config.provider、reason.failure 归一化后调用。
+  const handleRequestFailure = (payload, next) => {
     if (disposed) return next()
     const { agent, turn, step, provider, failure, signal } = payload
     // 多模态不支持不是「等一等就好」的失败：省略图片 + 注入提示后同一步重发；
@@ -1374,9 +1379,31 @@ export function apply(ctx, config = {}) {
       record({ type: 'retrying', agent: entry.agent, provider, failure: label, rule: rule.code, retry: attempt, maxRetries: rule.maxRetries })
       return { kind: 'retry' }
     })
+  }
+
+  // prepend：置于水流最外层，命中规则的失败先由本插件处理（否决内置快速重试）。
+  // 旧宿主（DSH < 0.4.0-alpha.1）：失败时派发 agent/request-error（waterfall）。
+  const disposeListener = ctx.on('agent/request-error', (payload, next) => handleRequestFailure(payload, next), { prepend: true })
+
+  // 新宿主（DSH >= 0.4.0-alpha.1）：agent/request-error 已移除，改为每次请求尝试结束都派发
+  // agent/request-finish（含成功、工具调用、max-tokens）。只有 reason.kind 为 error/aborted
+  // 才是失败，才进入规则匹配；其余结束原因必须原样 next() 放行——绝不能在成功请求上返回
+  // retry，否则宿主会把正常回答丢弃并按原样重发，形成死循环。
+  const disposeFinishListener = ctx.on('agent/request-finish', (payload, next) => {
+    const reason = payload?.reason
+    if (reason?.kind !== 'error' && reason?.kind !== 'aborted') return next()
+    const config = payload?.config
+    return handleRequestFailure({
+      agent: payload?.agent,
+      turn: payload?.turn,
+      step: payload?.step,
+      provider: config?.provider,
+      failure: reason.failure,
+      signal: payload?.signal,
+    }, next)
   }, { prepend: true })
 
-  // ---- 输出 token 截断自动续写。max-tokens 不是失败：它不经过 request-error 瀑布，
+  // ---- 输出 token 截断自动续写。max-tokens 不是失败：它不经过请求失败事件，
   // 所以只能自己观察每次 attempt 的 finish，再在轮次收尾处投递一条「继续」。
   /** agentId -> { turn, truncations, toolSteps, finishKind, textChars, cutTextChars, sawMaxTokens } */
   const continuations = new Map()
@@ -1555,7 +1582,7 @@ export function apply(ctx, config = {}) {
   // llm/stream 是 waterfall：next() 返回下游真正的流。在它外面包一层异步生成器，
   // 在第一次拉取处起表；第一个内容 chunk 到达就撤表。到点不再拉取，而是**产出一个
   // 终止 finish chunk**（kind:'error'，code:'TIMEOUT'）——从中间件抛异常会直接穿出
-  // agent-loop（llm/src/index.ts：「middleware 失败仍抛出」），不经过 request-error
+  // agent-loop（llm/src/index.ts：「middleware 失败仍抛出」），不经过请求失败事件
   // 瀑布，本插件的规则引擎就没机会重试；合成 finish 则走宿主正常失败路径。
   const TIMED_OUT = Symbol('llm-error-retry/first-token-timeout')
   const ABORTED = Symbol('llm-error-retry/first-token-aborted')
@@ -1771,6 +1798,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => {
     disposed = true
     disposeListener()
+    disposeFinishListener()
     disposeCleanup()
     disposeStreamWatch()
     disposeTurnStopping()
